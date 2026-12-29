@@ -217,6 +217,7 @@ jobs:
           if ($LASTEXITCODE -ne 2) { throw "expected exit 2, got $LASTEXITCODE" }
           if (Test-Path "$d\partial.jsonl") { throw "partial report was not deleted" }
           Remove-Item -Recurse -Force $s, $d -ErrorAction SilentlyContinue
+          exit 0
 
       - name: Upload Windows release assets directly (zero Actions storage)
         if: github.event_name != 'pull_request'
