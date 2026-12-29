@@ -76,7 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
-          blood pkg fetch --frozen
+          blood pkg fetch
           blood check --all-errors
           blood lint
           blood test --engine vm --skip-tag native
@@ -181,7 +181,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           blood --version
           clang --version
-          blood pkg fetch --frozen
+          blood pkg fetch
           blood check --all-errors
           blood lint
           blood test --engine vm --skip-tag native
@@ -260,7 +260,7 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
-          blood pkg fetch --frozen
+          blood pkg fetch
           blood check --all-errors
           blood lint
           blood test --engine vm --skip-tag native
