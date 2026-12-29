@@ -16,7 +16,7 @@ env:
 
 jobs:
   init-release:
-    name: "Ensure GitHub Release ${{ env.RELEASE_TAG }}"
+    name: "Ensure GitHub Release v0.1.0"
     runs-on: ubuntu-22.04
     if: github.event_name != 'pull_request'
     steps:
