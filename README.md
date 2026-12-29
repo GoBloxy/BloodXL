@@ -1,5 +1,7 @@
 # BloodCompare
 
+![BloodCompare banner](assets/bloodcompare-banner.jpg)
+
 Compare two sorted CSV exports by ID, inspect changed cells and save a small report without loading either file into memory in full.
 
 Built in **[Blood](https://blood.so/) `0.0.25`** with a pure, zero-RC streaming core (`caps: []`), exhaustive `pkg/verify` proofs, a scriptable CI/agent CLI, and a warm-dark native `pkg/ui` desktop app.
