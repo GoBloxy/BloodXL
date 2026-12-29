@@ -1,6 +1,6 @@
-namespace bloodcompare_ui
+namespace bloodxl_ui
 
-// Warm-dark instrumentation palette for BloodCompare.
+// Warm-dark instrumentation palette for BloodXL.
 pub const COLOR_BG: u32 = 0x0f0e0du32
 pub const COLOR_SURFACE: u32 = 0x171513u32
 pub const COLOR_SURFACE_ALT: u32 = 0x1f1c18u32
@@ -49,7 +49,7 @@ pub enum RowFilter {
     AllDiffs
 }
 
-/// Messages driving the BloodCompare desktop UI and headless tests.
+/// Messages driving the BloodXL desktop UI and headless tests.
 @derive(Eq)
 pub enum Msg {
     SetLeftPath(str)
@@ -81,8 +81,8 @@ pub struct AppState {
     pub left_scanned_bytes: u64 = 0
     pub right_scanned_bytes: u64 = 0
     pub elapsed_ms: u64 = 0
-    pub counts: bloodcompare_core.Counts = bloodcompare_core.Counts {}
-    pub preview: bloodcompare_core.PreviewBuffer
+    pub counts: bloodxl_core.Counts = bloodxl_core.Counts {}
+    pub preview: bloodxl_core.PreviewBuffer
     pub visible_indices: Vec<u64> = []
     pub vlist: ui.VList
     pub selected_visible: Option<u64> = .None
@@ -101,7 +101,7 @@ priv fn make_empty_vlist() -> ui.VList {
 
 pub fn AppState.new() -> AppState {
     AppState {
-        preview: bloodcompare_core.PreviewBuffer.default()
+        preview: bloodxl_core.PreviewBuffer.default()
         vlist: make_empty_vlist()
     }
 }
@@ -156,7 +156,7 @@ pub fn AppState.reset_for_scan(mut s: AppState) {
     s.left_scanned_bytes = 0
     s.right_scanned_bytes = 0
     s.elapsed_ms = 0
-    s.counts = bloodcompare_core.Counts {}
+    s.counts = bloodxl_core.Counts {}
     s.preview.clear()
     s.visible_indices.clear()
     s.vlist = make_empty_vlist()
@@ -169,7 +169,7 @@ pub fn AppState.reset_for_scan(mut s: AppState) {
     s.export_requested = false
 }
 
-pub fn AppState.apply_diff(mut s: AppState, move d: bloodcompare_core.DiffRecord) {
+pub fn AppState.apply_diff(mut s: AppState, move d: bloodxl_core.DiffRecord) {
     let retained = s.preview.push(d)
     if retained {
         let idx = s.preview.items.len() - 1
@@ -187,7 +187,7 @@ pub fn AppState.apply_diff(mut s: AppState, move d: bloodcompare_core.DiffRecord
     }
 }
 
-pub fn AppState.finish_ok(mut s: AppState, summary: bloodcompare_core.Summary, elapsed_ms: u64) {
+pub fn AppState.finish_ok(mut s: AppState, summary: bloodxl_core.Summary, elapsed_ms: u64) {
     s.counts = summary.counts
     s.left_scanned_bytes = summary.left_bytes
     s.right_scanned_bytes = summary.right_bytes
@@ -267,10 +267,10 @@ pub fn format_bytes(bytes: u64) -> str {
 pub fn build_preview_jsonl(s: AppState) -> str {
     let w = std.json.Writer.with_capacity(1024)
     for rec in s.preview.items {
-        bloodcompare_core.write_diff_jsonl(mut w, rec)
+        bloodxl_core.write_diff_jsonl(mut w, rec)
     }
     if s.complete && s.sorted_verified {
-        let summary = bloodcompare_core.Summary {
+        let summary = bloodxl_core.Summary {
             key_column: s.key_col.clone()
             key_index: 0
             columns: 0
@@ -282,7 +282,7 @@ pub fn build_preview_jsonl(s: AppState) -> str {
             complete: true
             sorted_verified: true
         }
-        bloodcompare_core.write_summary_jsonl(mut w, summary, s.preview.capped)
+        bloodxl_core.write_summary_jsonl(mut w, summary, s.preview.capped)
     }
     w.finish()
 }

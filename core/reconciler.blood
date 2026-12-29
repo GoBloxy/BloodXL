@@ -1,4 +1,4 @@
-namespace bloodcompare_core
+namespace bloodxl_core
 
 /// One step yielded by the pure streaming [[Reconciler]].
 pub enum Step {

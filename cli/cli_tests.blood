@@ -1,4 +1,4 @@
-namespace bloodcompare
+namespace bloodxl
 
 test "CLI parser handles diff, gen-fixture, help, version, and invalid args" {
     let h = parse_args(["--help"])?

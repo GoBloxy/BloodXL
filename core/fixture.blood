@@ -1,4 +1,4 @@
-namespace bloodcompare_core
+namespace bloodxl_core
 
 pub const FIXTURE_HEADER: str = "sku,name,category,currency,price,stock,updated_at,vendor_code\n"
 pub const FIXTURE_LAUNCH_ROWS: u64 = 10_000_000

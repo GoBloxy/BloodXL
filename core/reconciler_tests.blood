@@ -1,4 +1,4 @@
-namespace bloodcompare_core
+namespace bloodxl_core
 
 /// Independent naive reference reconciler for differential testing.
 /// Parses complete UTF-8 RFC-4180 slices via `csv.for_each_record` and compares sorted maps.

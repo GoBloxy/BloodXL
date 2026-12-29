@@ -1,4 +1,4 @@
-namespace bloodcompare_ui
+namespace bloodxl_ui
 
 priv fn c_rgb(hex: u32) -> ui.Color {
     ui.Color.from_rgb(hex, 1.0)
@@ -15,7 +15,7 @@ priv fn phase_color(p: RunPhase) -> ui.Color {
     }
 }
 
-priv fn class_color(k: bloodcompare_core.RowClass) -> ui.Color {
+priv fn class_color(k: bloodxl_core.RowClass) -> ui.Color {
     match k {
         .Unchanged => c_rgb(COLOR_OK)
         .Changed => c_rgb(COLOR_WARN)
@@ -84,7 +84,7 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
     v.row("header", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
         v.rect("brand_bar", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 34.0 }, style: accent_dot })
         v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            v.text("wordmark", "BloodCompare", title_st)
+            v.text("wordmark", "BloodXL", title_st)
             v.text("subtitle", "Constant-memory keyed CSV reconciler", sub_st)
         }
         v.row("status_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>

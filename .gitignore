@@ -11,7 +11,7 @@ dist/
 # Local fixture exports (e.g. 2 GB launch demos)
 fixtures/
 tmp/
-.bloodcompare-tmp/
+.bloodxl-tmp/
 
 # OS and editor metadata
 .DS_Store

@@ -1,13 +1,13 @@
-/// `bloodcompare_ui`: warm-dark native desktop UI for BloodCompare built on `pkg/ui`.
+/// `bloodxl_ui`: warm-dark native desktop UI for BloodXL built on `pkg/ui`.
 Package {
-    name: "bloodcompare_ui"
+    name: "bloodxl_ui"
     version: "0.1.0"
     src: "."
-    entry: "bloodcompare_ui.main"
+    entry: "bloodxl_ui.main"
     caps: [.Clock, .Env, .Fs]
     test_caps: [.Env, .Fs, .Stdio]
     deps: [
-        Dep { name: "bloodcompare_core" }
+        Dep { name: "bloodxl_core" }
         Dep { name: "motion", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }

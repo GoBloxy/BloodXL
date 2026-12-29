@@ -1,4 +1,4 @@
-namespace bloodcompare_ui
+namespace bloodxl_ui
 
 priv fn on_scene(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     update_pure(mut s, move msg)
@@ -12,7 +12,7 @@ priv fn sample_launch_state() -> AppState {
     s.left_scanned_bytes = 2_000_000_000
     s.right_scanned_bytes = 2_000_000_000
     s.elapsed_ms = 4_210
-    s.counts = bloodcompare_core.Counts {
+    s.counts = bloodxl_core.Counts {
         unchanged: 9_999_999
         changed: 1
         added: 0
@@ -21,7 +21,7 @@ priv fn sample_launch_state() -> AppState {
     s.phase = .Differences
     s.complete = true
     s.sorted_verified = true
-    s.apply_diff(bloodcompare_core.DiffRecord {
+    s.apply_diff(bloodxl_core.DiffRecord {
         kind: .Changed
         key: "08400003"
         left_row: .Some(8_400_003)
@@ -30,7 +30,7 @@ priv fn sample_launch_state() -> AppState {
         right_line: .Some(8_400_004)
         left_byte_offset: .Some(1_680_000_460)
         right_byte_offset: .Some(1_680_000_460)
-        cells: [bloodcompare_core.CellChange {
+        cells: [bloodxl_core.CellChange {
             column: 4
             name: "price"
             left: "19.99"
@@ -78,17 +78,17 @@ test "clicking Start, Cancel, Filter, and Export JSONL transitions pure state cl
     assert !state.sorted_verified
 
     // Apply a changed row and an added row, then verify filter toggle updates visible count.
-    state.apply_diff(bloodcompare_core.DiffRecord {
+    state.apply_diff(bloodxl_core.DiffRecord {
         kind: .Added
         key: "00000010"
         right_row: .Some(10)
     })
-    state.apply_diff(bloodcompare_core.DiffRecord {
+    state.apply_diff(bloodxl_core.DiffRecord {
         kind: .Changed
         key: "08400003"
         left_row: .Some(8_400_003)
         right_row: .Some(8_400_003)
-        cells: [bloodcompare_core.CellChange { column: 4, name: "price", left: "19.99", right: "199.99" }]
+        cells: [bloodxl_core.CellChange { column: 4, name: "price", left: "19.99", right: "199.99" }]
     })
     assert state.visible_indices.len() == 1
     let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
@@ -153,17 +153,17 @@ test "view model state transitions handle start, cancel, diff, filter, jump, and
     assert state.cancel_requested
     assert !state.complete
 
-    state.apply_diff(bloodcompare_core.DiffRecord {
+    state.apply_diff(bloodxl_core.DiffRecord {
         kind: .Added
         key: "00000010"
         right_row: .Some(10)
     })
-    state.apply_diff(bloodcompare_core.DiffRecord {
+    state.apply_diff(bloodxl_core.DiffRecord {
         kind: .Changed
         key: "08400003"
         left_row: .Some(8_400_003)
         right_row: .Some(8_400_003)
-        cells: [bloodcompare_core.CellChange { column: 4, name: "price", left: "19.99", right: "199.99" }]
+        cells: [bloodxl_core.CellChange { column: 4, name: "price", left: "19.99", right: "199.99" }]
     })
     assert state.visible_indices.len() == 1
     update_pure(mut state, .SetFilter(.AllDiffs))

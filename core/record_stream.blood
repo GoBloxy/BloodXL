@@ -1,4 +1,4 @@
-namespace bloodcompare_core
+namespace bloodxl_core
 
 /// Contiguous decoded bytes for one CSV record, reused across rows with zero per-row allocation.
 pub struct RowBuf {

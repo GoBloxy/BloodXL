@@ -1,7 +1,7 @@
-/// `bloodcompare_core`: pure bounded-memory CSV reconciler, JSONL evidence writer,
+/// `bloodxl_core`: pure bounded-memory CSV reconciler, JSONL evidence writer,
 /// external-sort planner, and deterministic fixture generator.
 Package {
-    name: "bloodcompare_core"
+    name: "bloodxl_core"
     version: "0.1.0"
     src: "."
     caps: []

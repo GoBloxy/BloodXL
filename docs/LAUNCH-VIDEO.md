@@ -1,10 +1,10 @@
-# BloodCompare Launch Video Kit
+# BloodXL Launch Video Kit
 
 Hook line (use only **after** recording and verifying the 10M-row fixture on native hardware):
 
 > I changed one price in ten million rows. Excel's sheet stops at 1,048,576. This tiny Blood app found the exact cell.
 
-Replace every `[MEASURED_*]` token below with real numbers captured from `./dist/bloodcompare` on the recording machine (never use estimates or aims).
+Replace every `[MEASURED_*]` token below with real numbers captured from `./dist/bloodxl` on the recording machine (never use estimates or aims).
 
 ## 1. Fixture & Demo Commands
 
@@ -12,33 +12,33 @@ Build the native release CLI and UI on macOS arm64, Linux x86-64, or Windows (Cl
 
 ```sh
 blood pkg fetch --frozen
-blood build bloodcompare.main -o ./dist/bloodcompare --opt 3
-blood build bloodcompare_ui.main -o ./dist/bloodcompare-ui --opt 3
+blood build bloodxl.main -o ./dist/bloodxl --opt 3
+blood build bloodxl_ui.main -o ./dist/bloodxl-ui --opt 3
 ```
 
 Generate the two launch fixtures (10M rows ≈ 2 GB each; keep on fast SSD with >= 5 GB free):
 
 ```sh
 # 1. Primary demo: 10,000,000 rows, 1 changed price (19.99 -> 199.99) at row 8,400,003 (SKU 08400003)
-./dist/bloodcompare gen-fixture --rows 10000000 --out-dir ./fixtures/10m
+./dist/bloodxl gen-fixture --rows 10000000 --out-dir ./fixtures/10m
 
 # 2. Negative proof fixture: duplicate SKU near EOF (verifies fail-closed refusal)
-./dist/bloodcompare gen-fixture --rows 10000000 --out-dir ./fixtures/10m-dup --duplicate-at 9999999
+./dist/bloodxl gen-fixture --rows 10000000 --out-dir ./fixtures/10m-dup --duplicate-at 9999999
 ```
 
 Run the recorded CLI pass (save real wall time + peak RSS):
 
 ```sh
 # macOS:
-/usr/bin/time -l ./dist/bloodcompare diff ./fixtures/10m/left.csv ./fixtures/10m/right.csv \
+/usr/bin/time -l ./dist/bloodxl diff ./fixtures/10m/left.csv ./fixtures/10m/right.csv \
   --key sku --out ./fixtures/report.jsonl --json
 
 # Linux:
-/usr/bin/time -v ./dist/bloodcompare diff ./fixtures/10m/left.csv ./fixtures/10m/right.csv \
+/usr/bin/time -v ./dist/bloodxl diff ./fixtures/10m/left.csv ./fixtures/10m/right.csv \
   --key sku --out ./fixtures/report.jsonl --json
 
 # Negative proof (must exit 2 and refuse to certify):
-./dist/bloodcompare diff ./fixtures/10m-dup/left.csv ./fixtures/10m-dup/right.csv \
+./dist/bloodxl diff ./fixtures/10m-dup/left.csv ./fixtures/10m-dup/right.csv \
   --key sku --out ./fixtures/partial.jsonl --json
 echo "exit=$?"
 ```
@@ -49,7 +49,7 @@ echo "exit=$?"
 |---|---|---|---|
 | `0:00–0:04` | Split card showing `left.csv` and `right.csv` exact sizes from `ls -lh` | `10,000,000 prices · 1 changed` | "Ten million rows in two CSVs. Only one price changed." |
 | `0:04–0:09` | Real un-staged open of `left.csv` in Excel / worksheet hitting row `1,048,576` warning | `Worksheet stops at 1,048,576 rows` | "A worksheet runs out of room before row 1.1 million." *(Note: Power Query / Data Model can load more — keep comparison fair.)* |
-| `0:09–0:15` | Launch BloodCompare UI with both files selected, key set to `sku`, click **Start scan** | `Constant-memory streaming merge` | "BloodCompare streams both files key by key — no full load." |
+| `0:09–0:15` | Launch BloodXL UI with both files selected, key set to `sku`, click **Start scan** | `Constant-memory streaming merge` | "BloodXL streams both files key by key — no full load." |
 | `0:15–0:25` | Progress bar, live byte counter, and real stopwatch running beside Task Manager / Activity Monitor memory graph (label any sped-up segment!) | `Real stopwatch · Peak RSS: [MEASURED_PEAK_RSS]` | "Watch the row count climb while memory stays flat." |
 | `0:25–0:31` | Highlight lands on row `8,400,003` · SKU `08400003` · `price` `19.99 → 199.99` | `Row 8,400,003 · 08400003 · 19.99 → 199.99` | "There it is — SKU 08400003, ten times the price." |
 | `0:31–0:36` | Click **Export JSONL** and display the single 1-line JSONL record + `summary` trailer | `Exact row, line & byte offset exported` | "One tiny JSONL evidence record, formula-safe, with exact offsets." |
@@ -61,7 +61,7 @@ echo "exit=$?"
 - Increase terminal / table font size so `08400003` and `19.99 → 199.99` remain readable at phone thumbnail size.
 - `0:00–0:03`: Big text over the two ~2 GB file sizes: `10,000,000 ROWS · 1 WRONG PRICE`.
 - `0:03–0:08`: Excel warning card (`1,048,576` max rows).
-- `0:08–0:24`: BloodCompare scanning silently with big tabular stopwatch & live RAM readout (`[MEASURED_PEAK_RSS]`).
+- `0:08–0:24`: BloodXL scanning silently with big tabular stopwatch & live RAM readout (`[MEASURED_PEAK_RSS]`).
 - `0:24–0:32`: Snap zoom into `08400003` → `19.99 → 199.99`.
 - `0:32–0:40`: JSONL evidence line + `blood.so` / GitHub link card (`Exit 0/1/2 · MIT`).
 - Render a silent version with crisp captions so it works muted in autoplay feeds.
@@ -75,7 +75,7 @@ echo "exit=$?"
 >
 > Excel's sheet stops at 1,048,576.
 >
-> BloodCompare streamed both ~2 GB exports in [MEASURED_TIME] at [MEASURED_PEAK_RSS] peak RAM and landed on row 8,400,003 (SKU `08400003`: `19.99 -> 199.99`).
+> BloodXL streamed both ~2 GB exports in [MEASURED_TIME] at [MEASURED_PEAK_RSS] peak RAM and landed on row 8,400,003 (SKU `08400003`: `19.99 -> 199.99`).
 >
 > Built in Blood 0.0.25 (`[MEASURED_BINARY_SIZE]` CLI, MIT):
 > [REPO_URL]

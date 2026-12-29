@@ -1,11 +1,11 @@
-namespace bloodcompare
+namespace bloodxl
 
 priv const SORT_READ_CHUNK: u64 = 262_144
 priv const SORT_WRITE_FLUSH: u64 = 262_144
 
 priv fn write_run_file(
     path: str,
-    rows: [bloodcompare_core.SortRecord],
+    rows: [bloodxl_core.SortRecord],
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Truncate)?
     defer { let _ = try std.sys.Fs.close(move fd) }
@@ -29,17 +29,17 @@ priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => true
         e => {
-            std.sys.Stdio.eprintln("bloodcompare: warning: failed to remove \"${e.path}\": ${e.kind}")
+            std.sys.Stdio.eprintln("bloodxl: warning: failed to remove \"${e.path}\": ${e.kind}")
             false
         }
     }
 }
 
 priv fn resolve_key_for_sort(
-    spec: bloodcompare_core.KeySpec,
+    spec: bloodxl_core.KeySpec,
     headers: [str],
-    side: bloodcompare_core.Side,
-) -> u64 fails { bloodcompare_core.Error } {
+    side: bloodxl_core.Side,
+) -> u64 fails { bloodxl_core.Error } {
     match spec {
         .Index(ix) => {
             if ix >= headers.len {
@@ -61,8 +61,8 @@ priv fn merge_group_files(
     out_path: str,
     header_line: Option<[u8]>,
     key_index: u64,
-    opts: bloodcompare_core.Options,
-) needs { std.sys.Fs } fails { bloodcompare_core.Error, std.sys.IoError } {
+    opts: bloodxl_core.Options,
+) needs { std.sys.Fs } fails { bloodxl_core.Error, std.sys.IoError } {
     let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     defer {
         std.Vec.drain_with<std.os.Fd>(move fds) { move fd =>
@@ -73,7 +73,7 @@ priv fn merge_group_files(
         let fd = std.sys.Fs.open(p, .Read)?
         std.Vec.push_linear<std.os.Fd>(mut fds, move fd)
     }
-    let merger = bloodcompare_core.KWayMerger.new(input_paths.len, key_index, opts)?
+    let merger = bloodxl_core.KWayMerger.new(input_paths.len, key_index, opts)?
     let out_fd = std.sys.Fs.open(out_path, .Truncate)?
     defer { let _ = try std.sys.Fs.close(move out_fd) }
     let read_buf = std.bytes.Bytes.with_capacity(SORT_READ_CHUNK)
@@ -126,12 +126,12 @@ pub struct SortPaths {
 /// Cleans up every intermediate run file on both success and failure.
 pub fn sort_file_external(
     paths: SortPaths,
-    side: bloodcompare_core.Side,
-    key_spec: bloodcompare_core.KeySpec,
-    opts: bloodcompare_core.Options,
+    side: bloodxl_core.Side,
+    key_spec: bloodxl_core.KeySpec,
+    opts: bloodxl_core.Options,
     run_bytes: u64,
-) needs { std.sys.Fs, std.sys.Stdio } fails { bloodcompare_core.Error, std.sys.IoError } {
-    bloodcompare_core.validate_options(opts)?
+) needs { std.sys.Fs, std.sys.Stdio } fails { bloodxl_core.Error, std.sys.IoError } {
+    bloodxl_core.validate_options(opts)?
     std.sys.Fs.make_dir_all(paths.temp_dir)?
     let in_fd = std.sys.Fs.open(paths.input, .Read)?
     defer { let _ = try std.sys.Fs.close(move in_fd) }
@@ -143,17 +143,17 @@ pub fn sort_file_external(
         }
     }
 
-    let rs = bloodcompare_core.RecordStream.new(side, opts)
+    let rs = bloodxl_core.RecordStream.new(side, opts)
     let read_buf = std.bytes.Bytes.with_capacity(SORT_READ_CHUNK)
-    let row_buf = bloodcompare_core.RowBuf.new()
-    let header_buf = bloodcompare_core.RowBuf.new()
+    let row_buf = bloodxl_core.RowBuf.new()
+    let header_buf = bloodxl_core.RowBuf.new()
     let header_line = std.bytes.Bytes.with_capacity(256)
     let headers: Vec<str> = []
     let key_index: u64 = 0
     let have_header = false
     let in_eof = false
 
-    let chunk_rows: Vec<bloodcompare_core.SortRecord> = []
+    let chunk_rows: Vec<bloodxl_core.SortRecord> = []
     let chunk_bytes: u64 = 0
     let effective_limit = if run_bytes < 1024 { 1024 } else { run_bytes }
 
@@ -161,7 +161,7 @@ pub fn sort_file_external(
         if !have_header {
             match rs.next_record(mut header_buf)? {
                 .NeedMore => {
-                    if in_eof { fail bloodcompare_core.Error.EmptyFile { side } }
+                    if in_eof { fail bloodxl_core.Error.EmptyFile { side } }
                     read_buf.clear()
                     let n = std.sys.Fs.read_some_max(in_fd, mut read_buf, SORT_READ_CHUNK)?
                     if n == 0 {
@@ -172,11 +172,11 @@ pub fn sort_file_external(
                     }
                     continue
                 }
-                .Eof => fail bloodcompare_core.Error.EmptyFile { side }
+                .Eof => fail bloodxl_core.Error.EmptyFile { side }
                 .Row => {
                     headers = header_buf.to_strings(side)?
                     key_index = resolve_key_for_sort(key_spec, headers.view_of(), side)?
-                    bloodcompare_core.encode_row_canonical(header_buf, opts, mut header_line)
+                    bloodxl_core.encode_row_canonical(header_buf, opts, mut header_line)
                     have_header = true
                 }
             }
@@ -196,7 +196,7 @@ pub fn sort_file_external(
             .Eof => break
             .Row => {
                 if row_buf.len() != headers.len() {
-                    fail bloodcompare_core.Error.ColumnCountMismatch {
+                    fail bloodxl_core.Error.ColumnCountMismatch {
                         side
                         row: row_buf.row
                         line: row_buf.line
@@ -205,11 +205,11 @@ pub fn sort_file_external(
                         byte_offset: row_buf.byte_offset
                     }
                 }
-                let sr = bloodcompare_core.sort_record_from_row(row_buf, key_index, opts)
+                let sr = bloodxl_core.sort_record_from_row(row_buf, key_index, opts)
                 chunk_bytes += sr.approx_bytes()
                 chunk_rows.push(sr)
                 if chunk_bytes >= effective_limit {
-                    bloodcompare_core.sort_chunk(mut chunk_rows)
+                    bloodxl_core.sort_chunk(mut chunk_rows)
                     let rpath = std.path.join(paths.temp_dir, "${paths.prefix}_run_${run_paths.len()}.csv")
                     write_run_file(rpath, chunk_rows.view_of())?
                     run_paths.push(rpath)
@@ -220,7 +220,7 @@ pub fn sort_file_external(
         }
     }
     if chunk_rows.len() > 0 {
-        bloodcompare_core.sort_chunk(mut chunk_rows)
+        bloodxl_core.sort_chunk(mut chunk_rows)
         let rpath = std.path.join(paths.temp_dir, "${paths.prefix}_run_${run_paths.len()}.csv")
         write_run_file(rpath, chunk_rows.view_of())?
         run_paths.push(rpath)
@@ -237,7 +237,7 @@ pub fn sort_file_external(
         merge_group_files(single_slice, paths.output, .Some(header_line.view_of()), key_index, opts)?
         return
     }
-    let plan = bloodcompare_core.plan_merge_passes(run_paths.len(), bloodcompare_core.DEFAULT_MAX_MERGE_FANIN)
+    let plan = bloodxl_core.plan_merge_passes(run_paths.len(), bloodxl_core.DEFAULT_MAX_MERGE_FANIN)
     for gi in 0..plan.len() {
         let g = plan[gi]
         let is_final = gi + 1 == plan.len()

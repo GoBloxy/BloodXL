@@ -1,4 +1,4 @@
-name: CI
+name: CI and Release
 
 on:
   push:
@@ -7,140 +7,54 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 env:
   BLOOD_VERSION: "0.0.25"
+  RELEASE_TAG: "v0.1.0"
 
 jobs:
-  verify-unix:
-    name: "Check, Lint, Test & Build (${{ matrix.os }})"
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+  init-release:
+    name: "Ensure GitHub Release ${{ env.RELEASE_TAG }}"
+    runs-on: ubuntu-22.04
+    if: github.event_name != 'pull_request'
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Blood ${{ env.BLOOD_VERSION }}
-        shell: bash
+      - name: Create release if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          platform=$(uname -sm)
-          case "$platform" in
-            "Darwin arm64") host=macos-arm64 ;;
-            "Linux x86_64") host=linux-x86_64 ;;
-            "Linux aarch64") host=linux-arm64 ;;
-            *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
-          esac
-          archive="blood-${BLOOD_VERSION}-${host}.tar.gz"
-          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
-          tmp=$(mktemp -d)
-          curl -fsSL "$base/$archive" -o "$tmp/$archive"
-          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
-          (cd "$tmp" && grep "  $archive\$" SHA256SUMS.txt > archive.sha256 && (sha256sum -c archive.sha256 || shasum -a 256 -c archive.sha256))
-          mkdir -p "$HOME/.local/blood"
-          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
-          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
-          rm -rf "$tmp"
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "BloodXL ${RELEASE_TAG}" \
+              --notes "Portable constant-memory CSV reconciler built in Blood ${BLOOD_VERSION}. Release assets are uploaded directly without Actions storage artifacts."
+          fi
 
-      - name: Check compiler version and fetch locked packages
-        run: |
-          blood --version
-          blood pkg fetch --frozen
-
-      - name: Typecheck and ownership verification
-        run: blood check --all-errors
-
-      - name: Lint workspace
-        run: blood lint
-
-      - name: Run VM test suite (core, differential, pkg/verify proofs, pure CLI & UI view-model)
-        run: blood test --engine vm --skip-tag native
-
-      - name: Run native test suite
-        run: blood test --engine native
-
-      - name: Build release CLI binary
-        run: |
-          mkdir -p dist
-          blood build bloodcompare.main -o dist/bloodcompare --opt 3
-          ls -lh dist/bloodcompare
-
-      - name: Smoke-test release CLI binary
-        run: |
-          ./dist/bloodcompare --version
-          ./dist/bloodcompare gen-fixture --rows 1000 --out-dir /tmp/rs-smoke --json
-          set +e
-          ./dist/bloodcompare diff /tmp/rs-smoke/left.csv /tmp/rs-smoke/right.csv --key sku --out /tmp/rs-smoke/report.jsonl --json
-          rc=$?
-          set -e
-          test "$rc" -eq 1
-          grep -q '"complete":true' /tmp/rs-smoke/report.jsonl
-
-      - name: Build native desktop UI (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          blood build bloodcompare_ui.main -o dist/bloodcompare-ui --opt 3
-          ls -lh dist/bloodcompare-ui
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bloodcompare-${{ matrix.os }}
-          path: dist/
-
-  verify-windows:
-    name: "Check, Lint, Test & Build (windows-latest)"
-    runs-on: windows-latest
+  build-linux:
+    name: "Linux x86-64 (ubuntu-22.04, glibc 2.35 baseline)"
+    runs-on: ubuntu-22.04
+    needs: [init-release]
+    if: always() && (github.event_name == 'pull_request' || needs.init-release.result == 'success')
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood ${{ env.BLOOD_VERSION }}
-        shell: pwsh
+      - name: Install Clang 19 and optional desktop UI libraries
         run: |
-          $archive = "blood-${env:BLOOD_VERSION}-windows-x86_64.zip"
-          $base = "https://github.com/anomalyco/blood/releases/download/v${env:BLOOD_VERSION}"
-          $tmp = Join-Path $env:RUNNER_TEMP "blood-dl"
-          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-          Invoke-WebRequest "$base/$archive" -OutFile (Join-Path $tmp $archive)
-          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile (Join-Path $tmp "SHA256SUMS.txt")
-          $expected = (Select-String -Path (Join-Path $tmp "SHA256SUMS.txt") -Pattern "  $archive$").Line.Split(" ")[0]
-          $actual = (Get-FileHash (Join-Path $tmp $archive) -Algorithm SHA256).Hash.ToLower()
-          if ($actual -ne $expected.ToLower()) { throw "SHA-256 mismatch: $actual != $expected" }
-          $dest = Join-Path $env:RUNNER_TEMP "blood"
-          Expand-Archive (Join-Path $tmp $archive) -DestinationPath $dest -Force
-          $bin = if (Test-Path (Join-Path $dest "bin\blood.exe")) { Join-Path $dest "bin" } else { $dest }
-          Add-Content -Path $env:GITHUB_PATH -Value $bin
-
-      - name: Check compiler version and fetch locked packages
-        run: |
-          blood --version
-          blood pkg fetch --frozen
-
-      - name: Typecheck and ownership verification
-        run: blood check --all-errors
-
-      - name: Lint workspace
-        run: blood lint
-
-      - name: Run VM test suite
-        run: blood test --engine vm --skip-tag native
-
-      - name: Build release CLI binary
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          blood build bloodcompare.main -o dist\bloodcompare.exe --opt 3
-          Get-Item dist\bloodcompare.exe | Select-Object Name, Length
-
-  benchmark-10m:
-    name: "10M-row / ~2 GB Benchmark (ubuntu-latest)"
-    runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
-    steps:
-      - uses: actions/checkout@v4
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wget lsb-release software-properties-common gnupg time \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype6-dev libharfbuzz-dev libfontconfig1-dev libdbus-1-dev
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 19
+          echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
+          clang-19 --version
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
-        shell: bash
         run: |
           set -euo pipefail
           archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
@@ -151,49 +65,321 @@ jobs:
           (cd "$tmp" && grep "  $archive\$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256)
           mkdir -p "$HOME/.local/blood"
           tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
-          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          if [ -x "$HOME/.local/blood/bin/blood" ]; then
+            echo "$HOME/.local/blood/bin" >> "$GITHUB_PATH"
+          else
+            echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          fi
           rm -rf "$tmp"
 
-      - name: Fetch locked deps and build release CLI
+      - name: Fetch deps, check, lint, and test (VM + native)
         run: |
+          set -euo pipefail
+          blood --version
           blood pkg fetch --frozen
-          mkdir -p bench-out
-          blood build bloodcompare.main -o bench-out/bloodcompare --opt 3
-          stat -c '%s %n' bench-out/bloodcompare | tee bench-out/binary-size.txt
-          strip -o bench-out/bloodcompare.stripped bench-out/bloodcompare || true
-          test -f bench-out/bloodcompare.stripped && stat -c '%s %n' bench-out/bloodcompare.stripped | tee -a bench-out/binary-size.txt
+          blood check --all-errors
+          blood lint
+          blood test --engine vm --skip-tag native
+          blood test --engine native
 
-      - name: Record host environment
+      - name: Build portable Linux x86-64 CLI and UI binaries
+        env:
+          BLOOD_CPU: generic
         run: |
+          set -euo pipefail
+          mkdir -p dist
+          blood build bloodxl.main -o dist/bloodxl-linux-x86_64 --opt 3
+          blood build bloodxl_ui.main -o dist/bloodxl-ui-linux-x86_64 --opt 3
           {
-            echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "kernel=$(uname -srm)"
-            lscpu | grep -E 'Model name|CPU\(s\):' || true
-            free -h || true
-            blood --version
-          } | tee bench-out/host.txt
+            echo "=== ldd bloodxl-linux-x86_64 ==="
+            ldd dist/bloodxl-linux-x86_64 || true
+            echo "=== max GLIBC bloodxl-linux-x86_64 ==="
+            objdump -T dist/bloodxl-linux-x86_64 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 5 || true
+            echo "=== ldd bloodxl-ui-linux-x86_64 ==="
+            ldd dist/bloodxl-ui-linux-x86_64 || true
+            echo "=== sizes ==="
+            ls -lh dist/
+          } | tee dist/linux-runtime-info.txt
 
-      - name: Generate 10,000,000-row CSV pair (~2 GB each)
+      - name: Smoke-test portable Linux CLI binary
         run: |
-          mkdir -p "$RUNNER_TEMP/rs-10m"
-          ./bench-out/bloodcompare gen-fixture --rows 10000000 --out-dir "$RUNNER_TEMP/rs-10m" --json | tee bench-out/fixture.json
-          ls -lh "$RUNNER_TEMP/rs-10m"
-
-      - name: Measure wall time and peak RSS on 10M-row diff
-        run: |
+          set -euo pipefail
+          ./dist/bloodxl-linux-x86_64 --version
+          ./dist/bloodxl-linux-x86_64 gen-fixture --rows 10000 --out-dir /tmp/bx-smoke --json
           set +e
-          /usr/bin/time -v -o bench-out/time-10m.txt \
-            ./bench-out/bloodcompare diff "$RUNNER_TEMP/rs-10m/left.csv" "$RUNNER_TEMP/rs-10m/right.csv" \
-            --key sku --out bench-out/report-10m.jsonl --json > bench-out/summary-10m.json
+          ./dist/bloodxl-linux-x86_64 diff /tmp/bx-smoke/left.csv /tmp/bx-smoke/right.csv --key sku --out /tmp/bx-smoke/report.jsonl --json
           rc=$?
           set -e
-          echo "exit_code=$rc" | tee -a bench-out/time-10m.txt
           test "$rc" -eq 1
-          cat bench-out/summary-10m.json
-          cat bench-out/time-10m.txt
-          rm -rf "$RUNNER_TEMP/rs-10m"
+          grep -q '"complete":true' /tmp/bx-smoke/report.jsonl
+          ./dist/bloodxl-linux-x86_64 diff /tmp/bx-smoke/left.csv /tmp/bx-smoke/left.csv --key sku --json >/dev/null
+          ./dist/bloodxl-linux-x86_64 gen-fixture --rows 500 --out-dir /tmp/bx-dup --duplicate-at 499 --json
+          set +e
+          ./dist/bloodxl-linux-x86_64 diff /tmp/bx-dup/left.csv /tmp/bx-dup/right.csv --key sku --out /tmp/bx-dup/partial.jsonl --json
+          rc_dup=$?
+          set -e
+          test "$rc_dup" -eq 2
+          test ! -f /tmp/bx-dup/partial.jsonl
+          rm -rf /tmp/bx-smoke /tmp/bx-dup
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: benchmark-10m
-          path: bench-out/
+      - name: Upload Linux release assets directly (zero Actions storage)
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            dist/bloodxl-linux-x86_64 \
+            dist/bloodxl-ui-linux-x86_64 \
+            dist/linux-runtime-info.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+  build-windows:
+    name: "Windows x86-64"
+    runs-on: windows-latest
+    needs: [init-release]
+    if: always() && (github.event_name == 'pull_request' || needs.init-release.result == 'success')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate LLVM Clang and install Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            $candidates = @(
+              "C:\Program Files\LLVM\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin"
+            )
+            foreach ($c in $candidates) {
+              if (Test-Path (Join-Path $c "clang.exe")) {
+                Add-Content -Path $env:GITHUB_PATH -Value $c
+                Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_CC=$(Join-Path $c 'clang.exe')"
+                break
+              }
+            }
+          }
+          $archive = "blood-${env:BLOOD_VERSION}-windows-x86_64.zip"
+          $base = "https://github.com/anomalyco/blood/releases/download/v${env:BLOOD_VERSION}"
+          $tmp = Join-Path $env:RUNNER_TEMP "blood-dl"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Invoke-WebRequest "$base/$archive" -OutFile (Join-Path $tmp $archive)
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile (Join-Path $tmp "SHA256SUMS.txt")
+          $line = (Select-String -Path (Join-Path $tmp "SHA256SUMS.txt") -Pattern "  $archive$").Line
+          $expected = $line.Split(" ")[0].ToLower()
+          $actual = (Get-FileHash (Join-Path $tmp $archive) -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
+          $dest = Join-Path $env:RUNNER_TEMP "blood"
+          Expand-Archive (Join-Path $tmp $archive) -DestinationPath $dest -Force
+          $bin = if (Test-Path (Join-Path $dest "bin\blood.exe")) { Join-Path $dest "bin" } else { $dest }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+
+      - name: Fetch deps, check, lint, and test (VM + native)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood --version
+          clang --version
+          blood pkg fetch --frozen
+          blood check --all-errors
+          blood lint
+          blood test --engine vm --skip-tag native
+          blood test --engine native
+
+      - name: Build Windows x86-64 CLI and UI executables
+        shell: pwsh
+        env:
+          BLOOD_CPU: generic
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          blood build bloodxl.main -o dist\bloodxl-windows-x86_64.exe --opt 3
+          blood build bloodxl_ui.main -o dist\bloodxl-ui-windows-x86_64.exe --opt 3
+          Get-Item dist\*.exe | Select-Object Name, Length
+
+      - name: Smoke-test Windows CLI executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          .\dist\bloodxl-windows-x86_64.exe --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $s = Join-Path $env:RUNNER_TEMP "bx-win-smoke"
+          .\dist\bloodxl-windows-x86_64.exe gen-fixture --rows 10000 --out-dir $s --json
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\dist\bloodxl-windows-x86_64.exe diff "$s\left.csv" "$s\right.csv" --key sku --out "$s\report.jsonl" --json
+          if ($LASTEXITCODE -ne 1) { throw "expected exit 1, got $LASTEXITCODE" }
+          .\dist\bloodxl-windows-x86_64.exe diff "$s\left.csv" "$s\left.csv" --key sku --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "expected exit 0, got $LASTEXITCODE" }
+          $d = Join-Path $env:RUNNER_TEMP "bx-win-dup"
+          .\dist\bloodxl-windows-x86_64.exe gen-fixture --rows 500 --out-dir $d --duplicate-at 499 --json
+          .\dist\bloodxl-windows-x86_64.exe diff "$d\left.csv" "$d\right.csv" --key sku --out "$d\partial.jsonl" --json
+          if ($LASTEXITCODE -ne 2) { throw "expected exit 2, got $LASTEXITCODE" }
+          if (Test-Path "$d\partial.jsonl") { throw "partial report was not deleted" }
+          Remove-Item -Recurse -Force $s, $d -ErrorAction SilentlyContinue
+
+      - name: Upload Windows release assets directly (zero Actions storage)
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload $env:RELEASE_TAG `
+            dist\bloodxl-windows-x86_64.exe `
+            dist\bloodxl-ui-windows-x86_64.exe `
+            --repo $env:GITHUB_REPOSITORY `
+            --clobber
+
+  build-macos:
+    name: "macOS arm64"
+    runs-on: macos-latest
+    needs: [init-release]
+    if: always() && (github.event_name == 'pull_request' || needs.init-release.result == 'success')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp=$(mktemp -d)
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  $archive\$" SHA256SUMS.txt > archive.sha256 && shasum -a 256 -c archive.sha256)
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          if [ -x "$HOME/.local/blood/bin/blood" ]; then
+            echo "$HOME/.local/blood/bin" >> "$GITHUB_PATH"
+          else
+            echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          fi
+          rm -rf "$tmp"
+
+      - name: Fetch deps, check, lint, and test (VM + native)
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch --frozen
+          blood check --all-errors
+          blood lint
+          blood test --engine vm --skip-tag native
+          blood test --engine native
+
+      - name: Build macOS arm64 CLI and UI binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          blood build bloodxl.main -o dist/bloodxl-macos-arm64 --opt 3
+          blood build bloodxl_ui.main -o dist/bloodxl-ui-macos-arm64 --opt 3
+          ls -lh dist/
+
+      - name: Smoke-test macOS CLI binary
+        run: |
+          set -euo pipefail
+          ./dist/bloodxl-macos-arm64 --version
+          ./dist/bloodxl-macos-arm64 gen-fixture --rows 5000 --out-dir /tmp/bx-mac --json
+          set +e
+          ./dist/bloodxl-macos-arm64 diff /tmp/bx-mac/left.csv /tmp/bx-mac/right.csv --key sku --out /tmp/bx-mac/report.jsonl --json
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          rm -rf /tmp/bx-mac
+
+      - name: Upload macOS release assets directly (zero Actions storage)
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            dist/bloodxl-macos-arm64 \
+            dist/bloodxl-ui-macos-arm64 \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+  benchmark-10m-linux:
+    name: "Benchmark 1M + 10M rows (Linux ubuntu-22.04)"
+    runs-on: ubuntu-22.04
+    needs: [build-linux]
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install /usr/bin/time
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq time
+
+      - name: Download BloodXL Linux binary from release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" -p bloodxl-linux-x86_64 -D dist --repo "$GITHUB_REPOSITORY"
+          chmod +x dist/bloodxl-linux-x86_64
+
+      - name: Run 1M + 10M fair benchmark suite
+        run: python3 scripts/bench_linux.py dist/bloodxl-linux-x86_64 benchmarks-linux.json
+
+      - name: Upload benchmarks-linux.json to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$RELEASE_TAG" benchmarks-linux.json --repo "$GITHUB_REPOSITORY" --clobber
+
+  benchmark-10m-windows:
+    name: "Benchmark 1M + 10M rows (Windows)"
+    runs-on: windows-latest
+    needs: [build-windows]
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download BloodXL Windows binary from release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          gh release download $env:RELEASE_TAG -p bloodxl-windows-x86_64.exe -D dist --repo $env:GITHUB_REPOSITORY
+
+      - name: Run 1M + 10M Windows benchmark suite
+        shell: pwsh
+        run: python scripts/bench_windows.py dist\bloodxl-windows-x86_64.exe benchmarks-windows.json
+
+      - name: Upload benchmarks-windows.json to release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload $env:RELEASE_TAG benchmarks-windows.json --repo $env:GITHUB_REPOSITORY --clobber
+
+  publish-checksums:
+    name: "Combine benchmarks.json and SHA256SUMS.txt"
+    runs-on: ubuntu-22.04
+    needs: [build-linux, build-windows, build-macos, benchmark-10m-linux, benchmark-10m-windows]
+    if: github.event_name != 'pull_request'
+    steps:
+      - name: Download release assets, merge benchmarks, generate SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p rel
+          gh release download "$RELEASE_TAG" -D rel --repo "$GITHUB_REPOSITORY"
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          linux = json.loads(Path("rel/benchmarks-linux.json").read_text())
+          win = json.loads(Path("rel/benchmarks-windows.json").read_text())
+          combined = {"schema_version": 1, "linux": linux, "windows": win}
+          Path("rel/benchmarks.json").write_text(json.dumps(combined, indent=2) + "\n")
+          PY
+          (
+            cd rel
+            rm -f SHA256SUMS.txt
+            sha256sum bloodxl-linux-x86_64 bloodxl-ui-linux-x86_64 \
+              bloodxl-windows-x86_64.exe bloodxl-ui-windows-x86_64.exe \
+              bloodxl-macos-arm64 bloodxl-ui-macos-arm64 \
+              benchmarks.json benchmarks-linux.json benchmarks-windows.json \
+              linux-runtime-info.txt > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          gh release upload "$RELEASE_TAG" rel/benchmarks.json rel/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber

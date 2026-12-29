@@ -1,4 +1,4 @@
-namespace bloodcompare_core
+namespace bloodxl_core
 
 /// One buffered record queued for bounded external chunk sorting.
 /// Stores its raw key bytes alongside the canonical RFC-4180 LF-terminated line.

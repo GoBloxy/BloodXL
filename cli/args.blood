@@ -1,16 +1,16 @@
-namespace bloodcompare
+namespace bloodxl
 
 pub struct DiffArgs {
     pub left_path: str
     pub right_path: str
-    pub key_spec: bloodcompare_core.KeySpec
+    pub key_spec: bloodxl_core.KeySpec
     pub out_path: Option<str> = .None
     pub json: bool = false
     pub emit_unchanged: bool = false
     pub limit: Option<u64> = .None
     pub sort: bool = false
     pub sort_dir: Option<str> = .None
-    pub run_bytes: u64 = bloodcompare_core.DEFAULT_SORT_RUN_BYTES
+    pub run_bytes: u64 = bloodxl_core.DEFAULT_SORT_RUN_BYTES
     pub delimiter: u8 = ','
     pub strict_quotes: bool = true
 }
@@ -37,11 +37,11 @@ pub struct CliError {
 
 pub fn usage_text() -> str {
     """
-bloodcompare ${bloodcompare_core.VERSION} - constant-memory keyed CSV export reconciler
+bloodxl ${bloodxl_core.VERSION} - constant-memory keyed CSV export reconciler
 
 USAGE:
-  bloodcompare diff <left.csv> <right.csv> --key <col> [options]
-  bloodcompare gen-fixture --rows <N> --out-dir <dir> [options]
+  bloodxl diff <left.csv> <right.csv> --key <col> [options]
+  bloodxl gen-fixture --rows <N> --out-dir <dir> [options]
 
 DIFF OPTIONS:
   --key <name|index>     Key column header name (or 0-based digits)
@@ -110,7 +110,7 @@ priv fn parse_delimiter(val: str) -> u8 fails { CliError } {
     b
 }
 
-priv fn parse_key_flag(val: str) -> bloodcompare_core.KeySpec fails { CliError } {
+priv fn parse_key_flag(val: str) -> bloodxl_core.KeySpec fails { CliError } {
     if val.is_empty() {
         fail CliError { message: "--key value cannot be empty" }
     }
@@ -124,14 +124,14 @@ priv fn parse_key_flag(val: str) -> bloodcompare_core.KeySpec fails { CliError }
 
 priv fn parse_diff(args: [str]) -> Command fails { CliError } {
     let positionals: Vec<str> = []
-    let key_spec: Option<bloodcompare_core.KeySpec> = .None
+    let key_spec: Option<bloodxl_core.KeySpec> = .None
     let out_path: Option<str> = .None
     let json = false
     let emit_unchanged = false
     let limit: Option<u64> = .None
     let sort = false
     let sort_dir: Option<str> = .None
-    let run_bytes: u64 = bloodcompare_core.DEFAULT_SORT_RUN_BYTES
+    let run_bytes: u64 = bloodxl_core.DEFAULT_SORT_RUN_BYTES
     let delimiter: u8 = ','
     let strict_quotes = true
     let literal_pos = false
@@ -261,8 +261,8 @@ priv fn parse_gen_fixture(args: [str]) -> Command fails { CliError } {
     let .Some(n) = rows else {
         fail CliError { message: "gen-fixture requires --rows <N>" }
     }
-    if n == 0 || n > bloodcompare_core.FIXTURE_MAX_ROWS {
-        fail CliError { message: "--rows must be between 1 and ${bloodcompare_core.FIXTURE_MAX_ROWS}" }
+    if n == 0 || n > bloodxl_core.FIXTURE_MAX_ROWS {
+        fail CliError { message: "--rows must be between 1 and ${bloodxl_core.FIXTURE_MAX_ROWS}" }
     }
     let .Some(dir) = out_dir else {
         fail CliError { message: "gen-fixture requires --out-dir <dir>" }

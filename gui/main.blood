@@ -1,4 +1,4 @@
-namespace bloodcompare_ui
+namespace bloodxl_ui
 
 priv const UI_CHUNK_BYTES: u64 = 524_288
 priv const UI_STEPS_PER_TICK: u64 = 4_096
@@ -65,9 +65,9 @@ priv fn run_live_scan_slice(mut s: AppState) needs { std.sys.Fs } {
     }
     defer { let _ = try std.sys.Fs.close(move rfd) }
 
-    let key_spec: bloodcompare_core.KeySpec = .Name(s.key_col.clone())
+    let key_spec: bloodxl_core.KeySpec = .Name(s.key_col.clone())
     let rec = try {
-        bloodcompare_core.Reconciler.new(key_spec, bloodcompare_core.Options.default())?
+        bloodxl_core.Reconciler.new(key_spec, bloodxl_core.Options.default())?
     } catch {
         e => {
             s.fail(e.message())
@@ -151,7 +151,7 @@ priv fn run_live_scan_slice(mut s: AppState) needs { std.sys.Fs } {
 pub fn main() -> u8 needs { std.sys.Fs } {
     provide { ui.WindowHost } {
         ui.app.run(
-            "BloodCompare",
+            "BloodXL",
             1080.0,
             720.0,
             AppState.new(),

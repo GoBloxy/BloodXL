@@ -1,4 +1,4 @@
-namespace bloodcompare
+namespace bloodxl
 
 priv const IO_CHUNK_BYTES: u64 = 1_048_576
 priv const REPORT_FLUSH_BYTES: u64 = 65_536
@@ -15,7 +15,7 @@ priv fn write_stdout_str(s: str) -> bool needs { std.sys.Stdio } {
     } catch {
         std.sys.IoError { kind: .BrokenPipe, .. } => false
         e => {
-            std.sys.Stdio.eprintln("bloodcompare: write error: ${e.kind}")
+            std.sys.Stdio.eprintln("bloodxl: write error: ${e.kind}")
             false
         }
     }
@@ -35,16 +35,16 @@ priv fn report_cli_error(msg: str, json: bool) -> u8 needs { std.sys.Stdio } {
         w.newline()
         write_stdout_str(w.finish())
     } else {
-        write_stderr_line("bloodcompare: error: $msg")
+        write_stderr_line("bloodxl: error: $msg")
     }
     2u8
 }
 
-priv fn report_core_error(err: bloodcompare_core.Error, json: bool) -> u8 needs { std.sys.Stdio } {
+priv fn report_core_error(err: bloodxl_core.Error, json: bool) -> u8 needs { std.sys.Stdio } {
     if json {
-        write_stdout_str(bloodcompare_core.format_error_json(err))
+        write_stdout_str(bloodxl_core.format_error_json(err))
     } else {
-        write_stderr_line("bloodcompare: error: ${err.message()}")
+        write_stderr_line("bloodxl: error: ${err.message()}")
     }
     2u8
 }
@@ -54,8 +54,8 @@ priv fn report_io_error(err: std.sys.IoError, json: bool) -> u8 needs { std.sys.
 }
 
 priv fn format_human_summary(
-    s: bloodcompare_core.Summary,
-    preview: [bloodcompare_core.DiffRecord],
+    s: bloodxl_core.Summary,
+    preview: [bloodxl_core.DiffRecord],
     elapsed_ms: u64,
     report_path: Option<str>,
 ) -> str {
@@ -66,9 +66,9 @@ priv fn format_human_summary(
         0
     }
     let out: str = if s.counts.identical() {
-        "bloodcompare: IDENTICAL (verified to EOF)\n"
+        "bloodxl: IDENTICAL (verified to EOF)\n"
     } else {
-        "bloodcompare: DIFFERENCES FOUND (verified to EOF)\n"
+        "bloodxl: DIFFERENCES FOUND (verified to EOF)\n"
     }
     out.push("  key:       ${s.key_column} (column ${s.key_index})\n")
     out.push("  rows:      left=${s.counts.left_total()} right=${s.counts.right_total()}\n")
@@ -103,15 +103,15 @@ priv fn pick_sort_temp_dir(override_dir: Option<str>) -> str needs { std.sys.Env
         return d.clone()
     }
     if std.sys.Env.var("TEMP") is .Some(t) && !t.is_empty() {
-        return std.path.join(t, "bloodcompare-sort")
+        return std.path.join(t, "bloodxl-sort")
     }
     if std.sys.Env.var("TMP") is .Some(t) && !t.is_empty() {
-        return std.path.join(t, "bloodcompare-sort")
+        return std.path.join(t, "bloodxl-sort")
     }
     if std.sys.Env.var("TMPDIR") is .Some(t) && !t.is_empty() {
-        return std.path.join(t, "bloodcompare-sort")
+        return std.path.join(t, "bloodxl-sort")
     }
-    ".bloodcompare-tmp"
+    ".bloodxl-tmp"
 }
 
 priv fn run_diff_streaming(
@@ -120,14 +120,14 @@ priv fn run_diff_streaming(
     args: DiffArgs,
     t0_ns: u64,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let opts = bloodcompare_core.Options {
+    let opts = bloodxl_core.Options {
         delimiter: args.delimiter
         strict_quotes: args.strict_quotes
         emit_unchanged: args.emit_unchanged
         limit: args.limit
     }
     let rec = try {
-        bloodcompare_core.Reconciler.new(args.key_spec, opts)?
+        bloodxl_core.Reconciler.new(args.key_spec, opts)?
     } catch {
         e => return report_core_error(e, args.json)
     }
@@ -167,7 +167,7 @@ priv fn run_diff_streaming(
                 try {
                     std.sys.Fs.close(move prev)?
                 } catch {
-                    e => std.sys.Stdio.eprintln("bloodcompare: warning: close failed on \"${e.path}\": ${e.kind}")
+                    e => std.sys.Stdio.eprintln("bloodxl: warning: close failed on \"${e.path}\": ${e.kind}")
                 }
             }
             .None => {}
@@ -178,7 +178,7 @@ priv fn run_diff_streaming(
     let lbuf = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
     let rbuf = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
     let jbuf = std.json.Writer.with_capacity(REPORT_FLUSH_BYTES + 4096)
-    let preview = bloodcompare_core.PreviewBuffer.default()
+    let preview = bloodxl_core.PreviewBuffer.default()
     let left_eof = false
     let right_eof = false
 
@@ -227,7 +227,7 @@ priv fn run_diff_streaming(
             }
             .Emit(d) => {
                 if out_fd is .Some(fd) {
-                    bloodcompare_core.write_diff_jsonl(mut jbuf, d)
+                    bloodxl_core.write_diff_jsonl(mut jbuf, d)
                     if jbuf.len() >= REPORT_FLUSH_BYTES {
                         let res: Result<(), std.sys.IoError> = try {
                             std.sys.Fs.write_all(fd, jbuf.view_of())?
@@ -248,7 +248,7 @@ priv fn run_diff_streaming(
     }
 
     if out_fd is .Some(fd) {
-        bloodcompare_core.write_summary_jsonl(mut jbuf, summary, preview.capped)
+        bloodxl_core.write_summary_jsonl(mut jbuf, summary, preview.capped)
         if jbuf.len() > 0 {
             let res: Result<(), std.sys.IoError> = try {
                 std.sys.Fs.write_all(fd, jbuf.view_of())?
@@ -265,7 +265,7 @@ priv fn run_diff_streaming(
     certified = true
     let elapsed_ms = (std.perf.now_ns().saturating_sub(t0_ns)) / 1_000_000
     if args.json {
-        write_stdout_str(bloodcompare_core.format_summary_json(
+        write_stdout_str(bloodxl_core.format_summary_json(
             summary,
             preview.items.view_of(),
             preview.capped,
@@ -285,13 +285,13 @@ pub fn run_diff(args: DiffArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     }
     let temp_dir = pick_sort_temp_dir(args.sort_dir)
     let nonce = std.perf.now_ns()
-    let left_sorted = std.path.join(temp_dir, "bloodcompare_left_${nonce}.csv")
-    let right_sorted = std.path.join(temp_dir, "bloodcompare_right_${nonce}.csv")
+    let left_sorted = std.path.join(temp_dir, "bloodxl_left_${nonce}.csv")
+    let right_sorted = std.path.join(temp_dir, "bloodxl_right_${nonce}.csv")
     defer {
         remove_quiet(left_sorted)
         remove_quiet(right_sorted)
     }
-    let opts = bloodcompare_core.Options {
+    let opts = bloodxl_core.Options {
         delimiter: args.delimiter
         strict_quotes: args.strict_quotes
         emit_unchanged: args.emit_unchanged
@@ -340,8 +340,8 @@ pub fn run_diff(args: DiffArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
 
 pub fn run_gen_fixture(args: FixtureArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let t0_ns = std.perf.now_ns()
-    let change_row = args.change_row ?? bloodcompare_core.default_change_row(args.rows)
-    let spec = bloodcompare_core.FixtureSpec {
+    let change_row = args.change_row ?? bloodxl_core.default_change_row(args.rows)
+    let spec = bloodxl_core.FixtureSpec {
         rows: args.rows
         change_row
         duplicate_at: args.duplicate_at
@@ -373,14 +373,14 @@ pub fn run_gen_fixture(args: FixtureArgs) -> u8 needs { std.sys.Fs, std.sys.Stdi
 
     let lbuf = std.bytes.Bytes.with_capacity(FIXTURE_FLUSH_BYTES + 1024)
     let rbuf = std.bytes.Bytes.with_capacity(FIXTURE_FLUSH_BYTES + 1024)
-    lbuf.push_str(bloodcompare_core.FIXTURE_HEADER)
-    rbuf.push_str(bloodcompare_core.FIXTURE_HEADER)
+    lbuf.push_str(bloodxl_core.FIXTURE_HEADER)
+    rbuf.push_str(bloodxl_core.FIXTURE_HEADER)
     let left_bytes: u64 = 0
     let right_bytes: u64 = 0
 
     for row in 1..=args.rows {
-        bloodcompare_core.push_fixture_row(mut lbuf, row, spec, .Left)
-        bloodcompare_core.push_fixture_row(mut rbuf, row, spec, .Right)
+        bloodxl_core.push_fixture_row(mut lbuf, row, spec, .Left)
+        bloodxl_core.push_fixture_row(mut rbuf, row, spec, .Right)
         if lbuf.len() >= FIXTURE_FLUSH_BYTES {
             left_bytes += lbuf.len()
             let lw: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(lfd, lbuf.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
@@ -405,7 +405,7 @@ pub fn run_gen_fixture(args: FixtureArgs) -> u8 needs { std.sys.Fs, std.sys.Stdi
         if rw is .Err(e) { return report_io_error(e, args.json) }
     }
     let sku_buf = std.bytes.Bytes.new()
-    bloodcompare_core.push_sku_8(mut sku_buf, change_row)
+    bloodxl_core.push_sku_8(mut sku_buf, change_row)
     let change_sku = sku_buf.into_str_lossy()
     let elapsed_ms = (std.perf.now_ns().saturating_sub(t0_ns)) / 1_000_000
     if args.json {
@@ -420,8 +420,8 @@ pub fn run_gen_fixture(args: FixtureArgs) -> u8 needs { std.sys.Fs, std.sys.Stdi
             w.field_u64("right_bytes", right_bytes)
             w.field_u64("change_row", change_row)
             w.field_str("change_sku", change_sku)
-            w.field_str("old_price", bloodcompare_core.FIXTURE_LEFT_PRICE)
-            w.field_str("new_price", bloodcompare_core.FIXTURE_RIGHT_PRICE)
+            w.field_str("old_price", bloodxl_core.FIXTURE_LEFT_PRICE)
+            w.field_str("new_price", bloodxl_core.FIXTURE_RIGHT_PRICE)
             w.field_u64("elapsed_ms", elapsed_ms)
         }
         w.newline()
@@ -432,7 +432,7 @@ pub fn run_gen_fixture(args: FixtureArgs) -> u8 needs { std.sys.Fs, std.sys.Stdi
         )
         write_stdout_str("  left:   $left_path ($left_bytes bytes)\n")
         write_stdout_str("  right:  $right_path ($right_bytes bytes)\n")
-        write_stdout_str("  change: row $change_row sku=$change_sku price ${bloodcompare_core.FIXTURE_LEFT_PRICE} -> ${bloodcompare_core.FIXTURE_RIGHT_PRICE}\n")
+        write_stdout_str("  change: row $change_row sku=$change_sku price ${bloodxl_core.FIXTURE_LEFT_PRICE} -> ${bloodxl_core.FIXTURE_RIGHT_PRICE}\n")
     }
     0u8
 }
@@ -455,7 +455,7 @@ pub fn exec(raw_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdi
             0u8
         }
         .Version => {
-            write_stdout_str("bloodcompare ${bloodcompare_core.VERSION}\n")
+            write_stdout_str("bloodxl ${bloodxl_core.VERSION}\n")
             0u8
         }
         .Diff(args) => run_diff(args)

@@ -1,4 +1,4 @@
-namespace bloodcompare_core
+namespace bloodxl_core
 
 priv fn write_opt_u64(mut w: std.json.Writer, name: str, v: Option<u64>) {
     match v {

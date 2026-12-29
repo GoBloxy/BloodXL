@@ -1,4 +1,4 @@
-namespace bloodcompare_core
+namespace bloodxl_core
 
 /// Bounded in-memory accumulator for GUI preview tables and `--json` summary previews.
 /// Caps both retained record count and estimated heap bytes.
