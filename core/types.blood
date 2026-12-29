@@ -1,0 +1,276 @@
+namespace bloodcompare_core
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_MAX_FIELD_BYTES: u64 = 16_777_216
+pub const DEFAULT_MAX_FIELDS_PER_ROW: u64 = 65_536
+pub const DEFAULT_MAX_PREVIEW_CHANGES: u64 = 2_000
+pub const DEFAULT_MAX_PREVIEW_BYTES: u64 = 4_194_304
+pub const DEFAULT_SORT_RUN_BYTES: u64 = 16_777_216
+pub const DEFAULT_MAX_MERGE_FANIN: u64 = 32
+
+/// Which input CSV stream produced a record or error.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Side {
+    Left
+    Right
+}
+
+pub fn Side.label(s: Side) -> str {
+    match s {
+        .Left => "left"
+        .Right => "right"
+    }
+}
+
+/// Disjoint reconciliation class assigned to every input key.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RowClass {
+    Unchanged
+    Changed
+    Added
+    Removed
+}
+
+pub fn RowClass.label(c: RowClass) -> str {
+    match c {
+        .Unchanged => "unchanged"
+        .Changed => "changed"
+        .Added => "added"
+        .Removed => "removed"
+    }
+}
+
+/// Key column selector: exact header name or 0-based column index.
+@derive(Eq, Show)
+pub enum KeySpec {
+    Name(str)
+    Index(u64)
+}
+
+/// Reconciliation dialect and bounded-memory limits.
+@derive(Copy)
+pub struct Options {
+    pub delimiter: u8 = ','
+    pub quote: u8 = '"'
+    pub strict_quotes: bool = true
+    pub max_field_bytes: u64 = DEFAULT_MAX_FIELD_BYTES
+    pub max_fields_per_row: u64 = DEFAULT_MAX_FIELDS_PER_ROW
+    pub max_preview_changes: u64 = DEFAULT_MAX_PREVIEW_CHANGES
+    pub max_preview_bytes: u64 = DEFAULT_MAX_PREVIEW_BYTES
+    pub emit_unchanged: bool = false
+    pub limit: Option<u64> = .None
+}
+
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+pub fn Options.csv_options(o: Options) -> csv.Options {
+    csv.Options {
+        delimiter: o.delimiter
+        quote: o.quote
+        strict_quotes: o.strict_quotes
+        max_field_bytes: o.max_field_bytes
+        max_fields_per_row: o.max_fields_per_row
+        track_lines: true
+    }
+}
+
+/// Fail-closed reconciliation errors carrying exact source locations.
+@derive(Eq, Show)
+pub enum Error {
+    Csv { side: Side, error: csv.Error }
+    EmptyFile { side: Side }
+    KeyColumnNotFound { side: Side, spec: str }
+    HeaderWidthMismatch { left_columns: u64, right_columns: u64 }
+    HeaderMismatch { column: u64, left: str, right: str }
+    MissingKeyField { side: Side, row: u64, line: u64, key_column: u64, columns: u64, byte_offset: u64 }
+    ColumnCountMismatch { side: Side, row: u64, line: u64, expected: u64, actual: u64, byte_offset: u64 }
+    OutOfOrderKey { side: Side, row: u64, line: u64, key: str, previous_key: str, byte_offset: u64 }
+    DuplicateKey { side: Side, row: u64, line: u64, key: str, byte_offset: u64 }
+    Utf8Error { side: Side, row: u64, line: u64, column: u64, byte_offset: u64 }
+    InvalidOptions { message: str }
+    InvalidKeySpec { message: str }
+    SortLimitExceeded { message: str }
+}
+
+/// Stable snake_case error code for JSON agent output and diagnostics.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Csv { .. } => "csv_syntax"
+        .EmptyFile { .. } => "empty_file"
+        .KeyColumnNotFound { .. } => "key_column_not_found"
+        .HeaderWidthMismatch { .. } => "header_width_mismatch"
+        .HeaderMismatch { .. } => "header_mismatch"
+        .MissingKeyField { .. } => "missing_key_field"
+        .ColumnCountMismatch { .. } => "column_count_mismatch"
+        .OutOfOrderKey { .. } => "out_of_order_key"
+        .DuplicateKey { .. } => "duplicate_key"
+        .Utf8Error { .. } => "invalid_utf8"
+        .InvalidOptions { .. } => "invalid_options"
+        .InvalidKeySpec { .. } => "invalid_key_spec"
+        .SortLimitExceeded { .. } => "sort_limit_exceeded"
+    }
+}
+
+/// One-line actionable error description.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Csv { side, error } => {
+            "${side.label()}: CSV parse error: ${format_csv_error(error)}"
+        }
+        .EmptyFile { side } => "${side.label()}: file is empty (missing header row)"
+        .KeyColumnNotFound { side, spec } => "${side.label()}: key column \"$spec\" not found in header"
+        .HeaderWidthMismatch { left_columns, right_columns } => {
+            "header column count mismatch: left has $left_columns, right has $right_columns"
+        }
+        .HeaderMismatch { column, left, right } => {
+            "header mismatch at column $column: left \"$left\" != right \"$right\""
+        }
+        .MissingKeyField { side, row, line, key_column, columns, byte_offset } => {
+            "${side.label()}: row $row (line $line, offset $byte_offset) has $columns columns, missing key column $key_column"
+        }
+        .ColumnCountMismatch { side, row, line, expected, actual, byte_offset } => {
+            "${side.label()}: row $row (line $line, offset $byte_offset) has $actual columns, expected $expected"
+        }
+        .OutOfOrderKey { side, row, line, key, previous_key, byte_offset } => {
+            "${side.label()}: out-of-order key \"$key\" after \"$previous_key\" at row $row (line $line, offset $byte_offset)"
+        }
+        .DuplicateKey { side, row, line, key, byte_offset } => {
+            "${side.label()}: duplicate key \"$key\" at row $row (line $line, offset $byte_offset)"
+        }
+        .Utf8Error { side, row, line, column, byte_offset } => {
+            "${side.label()}: invalid UTF-8 at row $row column $column (line $line, offset $byte_offset)"
+        }
+        .InvalidOptions { message } => "invalid options: $message"
+        .InvalidKeySpec { message } => "invalid key selector: $message"
+        .SortLimitExceeded { message } => "sort failed: $message"
+    }
+}
+
+priv fn format_csv_error(e: csv.Error) -> str {
+    match e {
+        .UnclosedQuote { line, offset } => "unclosed quote at line $line byte $offset"
+        .BareQuote { line, offset } => "bare quote in unquoted field at line $line byte $offset"
+        .TrailingAfterQuote { line, offset } => "unexpected bytes after closing quote at line $line byte $offset"
+        .FieldTooLarge { line, offset } => "field exceeded max_field_bytes at line $line byte $offset"
+        .TooManyFields { line, offset } => "row exceeded max_fields_per_row at line $line byte $offset"
+    }
+}
+
+/// One differing cell between matched left and right records.
+@derive(Eq, Show)
+pub struct CellChange {
+    pub column: u64
+    pub name: str
+    pub left: str
+    pub right: str
+    pub formula_risk: bool = false
+}
+
+/// One emitted reconciliation event with exact 1-based data row numbers,
+/// 1-based physical line numbers, and 0-based byte offsets.
+@derive(Eq, Show)
+pub struct DiffRecord {
+    pub kind: RowClass
+    pub key: str
+    pub left_row: Option<u64> = .None
+    pub right_row: Option<u64> = .None
+    pub left_line: Option<u64> = .None
+    pub right_line: Option<u64> = .None
+    pub left_byte_offset: Option<u64> = .None
+    pub right_byte_offset: Option<u64> = .None
+    pub formula_risk: bool = false
+    pub cells: Vec<CellChange> = []
+}
+
+/// Exact partition totals across left and right streams.
+@derive(Copy, Eq, Show)
+pub struct Counts {
+    pub unchanged: u64 = 0
+    pub changed: u64 = 0
+    pub added: u64 = 0
+    pub removed: u64 = 0
+}
+
+pub fn Counts.left_total(c: Counts) -> u64 {
+    c.unchanged + c.changed + c.removed
+}
+
+pub fn Counts.right_total(c: Counts) -> u64 {
+    c.unchanged + c.changed + c.added
+}
+
+pub fn Counts.diff_total(c: Counts) -> u64 {
+    c.changed + c.added + c.removed
+}
+
+pub fn Counts.identical(c: Counts) -> bool {
+    c.changed == 0 && c.added == 0 && c.removed == 0
+}
+
+/// Certified reconciliation summary produced only after both streams reach EOF cleanly.
+@derive(Eq, Show)
+pub struct Summary {
+    pub version: str = VERSION
+    pub key_column: str
+    pub key_index: u64
+    pub columns: u64
+    pub counts: Counts
+    pub left_bytes: u64
+    pub right_bytes: u64
+    pub emitted_records: u64 = 0
+    pub report_truncated: bool = false
+    pub complete: bool = false
+    pub sorted_verified: bool = false
+    pub first_diff_key: Option<str> = .None
+    pub first_diff_row: Option<u64> = .None
+    pub first_diff_kind: Option<RowClass> = .None
+}
+
+/// Bytewise lexicographic comparison on raw byte slices (zero allocation).
+pub fn cmp_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len < b.len { .Less } else if a.len > b.len { .Greater } else { .Equal }
+}
+
+/// Returns true if `s` starts with a spreadsheet formula trigger character.
+pub fn is_formula_trigger(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = s.byte(0)
+    b == '=' || b == '+' || b == '-' || b == '@' || b == '\t' || b == '\r'
+}
+
+/// Prefixes spreadsheet formula triggers with `'` for safe CSV export if ever needed.
+pub fn defuse_formula(s: str) -> str {
+    if is_formula_trigger(s) {
+        let out: str = "'"
+        out.push(s)
+        out
+    } else {
+        s.clone()
+    }
+}
+
+/// Validates dialect and limit options before starting a scan.
+pub fn validate_options(o: Options) fails { Error } {
+    if o.delimiter == '\n' || o.delimiter == '\r' {
+        fail .InvalidOptions { message: "delimiter cannot be CR or LF" }
+    }
+    if o.quote == '\n' || o.quote == '\r' {
+        fail .InvalidOptions { message: "quote cannot be CR or LF" }
+    }
+    if o.delimiter == o.quote {
+        fail .InvalidOptions { message: "delimiter and quote must be distinct bytes" }
+    }
+    if o.max_field_bytes == 0 {
+        fail .InvalidOptions { message: "max_field_bytes must be > 0" }
+    }
+    if o.max_fields_per_row == 0 {
+        fail .InvalidOptions { message: "max_fields_per_row must be > 0" }
+    }
+}

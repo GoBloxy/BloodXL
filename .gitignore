@@ -1,0 +1,18 @@
+# Blood store and build outputs
+.blood/
+target/
+build/
+dist/
+*.exe
+*.out
+*.jsonl
+*.tmp
+
+# Local fixture exports (e.g. 2 GB launch demos)
+fixtures/
+tmp/
+.bloodcompare-tmp/
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db

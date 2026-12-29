@@ -1,0 +1,338 @@
+namespace bloodcompare_ui
+
+// Warm-dark instrumentation palette for BloodCompare.
+pub const COLOR_BG: u32 = 0x0f0e0du32
+pub const COLOR_SURFACE: u32 = 0x171513u32
+pub const COLOR_SURFACE_ALT: u32 = 0x1f1c18u32
+pub const COLOR_SURFACE_SELECTED: u32 = 0x2b2217u32
+pub const COLOR_BORDER: u32 = 0x2f2a24u32
+pub const COLOR_TEXT: u32 = 0xf5f1ebu32
+pub const COLOR_MUTED: u32 = 0xa69c91u32
+pub const COLOR_SUBTLE: u32 = 0x766c62u32
+pub const COLOR_ACCENT: u32 = 0xe8913au32
+pub const COLOR_ACCENT_SOFT: u32 = 0x3a2614u32
+pub const COLOR_OK: u32 = 0x4ec486u32
+pub const COLOR_WARN: u32 = 0xf2b84bu32
+pub const COLOR_ADDED: u32 = 0x5fb3f5u32
+pub const COLOR_DANGER: u32 = 0xf06a5eu32
+
+pub const TABLE_ROW_HEIGHT_PT: f32 = 34.0
+pub const TABLE_VIEW_HEIGHT_PT: f32 = 280.0
+pub const MAX_VLIST_ROWS: u64 = 2_000
+
+/// Current scan lifecycle displayed in the header badge and controls.
+@derive(Copy, Eq, Show)
+pub enum RunPhase {
+    Idle
+    Scanning
+    Identical
+    Differences
+    Failed
+    Cancelled
+}
+
+pub fn RunPhase.label(p: RunPhase) -> str {
+    match p {
+        .Idle => "Ready"
+        .Scanning => "Scanning"
+        .Identical => "Identical"
+        .Differences => "Differences"
+        .Failed => "Failed"
+        .Cancelled => "Cancelled"
+    }
+}
+
+/// Active table filter mode.
+@derive(Copy, Eq, Show)
+pub enum RowFilter {
+    ChangedOnly
+    AllDiffs
+}
+
+/// Messages driving the BloodCompare desktop UI and headless tests.
+@derive(Eq)
+pub enum Msg {
+    SetLeftPath(str)
+    SetRightPath(str)
+    SetKeyCol(str)
+    SetReportPath(str)
+    StartScan
+    CancelScan
+    SetFilter(RowFilter)
+    SelectRow(u64)
+    JumpFirstDiff
+    ScrollRows(f32)
+    ExportJsonl
+    Tick
+    Quit
+}
+
+/// Pure UI state (zero OS file handles) so `draw` and `update_pure` run deterministically
+/// inside `ui.FakeShell` and `ui.Window.headless(.Dark)` VM tests.
+pub struct AppState {
+    pub left_path: str = "fixtures/left.csv"
+    pub right_path: str = "fixtures/right.csv"
+    pub key_col: str = "sku"
+    pub report_path: str = "fixtures/report.jsonl"
+    pub phase: RunPhase = .Idle
+    pub filter: RowFilter = .ChangedOnly
+    pub left_total_bytes: u64 = 0
+    pub right_total_bytes: u64 = 0
+    pub left_scanned_bytes: u64 = 0
+    pub right_scanned_bytes: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub counts: bloodcompare_core.Counts = bloodcompare_core.Counts {}
+    pub preview: bloodcompare_core.PreviewBuffer
+    pub visible_indices: Vec<u64> = []
+    pub vlist: ui.VList
+    pub selected_visible: Option<u64> = .None
+    pub error_message: Option<str> = .None
+    pub export_status: Option<str> = .None
+    pub sorted_verified: bool = false
+    pub complete: bool = false
+    pub start_requested: bool = false
+    pub cancel_requested: bool = false
+    pub export_requested: bool = false
+}
+
+priv fn make_empty_vlist() -> ui.VList {
+    ui.VList.from(MAX_VLIST_ROWS, 0, [], [], TABLE_VIEW_HEIGHT_PT, TABLE_ROW_HEIGHT_PT * 2.0)
+}
+
+pub fn AppState.new() -> AppState {
+    AppState {
+        preview: bloodcompare_core.PreviewBuffer.default()
+        vlist: make_empty_vlist()
+    }
+}
+
+/// Fraction of total input bytes scanned in `[0.0, 1.0]`.
+pub fn AppState.progress(s: AppState) -> f32 {
+    if s.phase is .Identical | .Differences {
+        return 1.0
+    }
+    let total = s.left_total_bytes + s.right_total_bytes
+    if total == 0 {
+        return 0.0
+    }
+    let done = s.left_scanned_bytes + s.right_scanned_bytes
+    let frac = done.to_f64() / total.to_f64()
+    if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac.to_f32() }
+}
+
+pub fn AppState.rows_scanned(s: AppState) -> u64 {
+    let lt = s.counts.left_total()
+    let rt = s.counts.right_total()
+    if lt > rt { lt } else { rt }
+}
+
+/// Rebuilds the filtered visible index list and virtual list heights from `preview`.
+pub fn AppState.sync_visible(mut s: AppState) {
+    s.visible_indices.clear()
+    let row_h = ui.engine.units(TABLE_ROW_HEIGHT_PT)
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for i in 0..s.preview.items.len() {
+        let include = match s.filter {
+            .ChangedOnly => s.preview.items[i].kind is .Changed
+            .AllDiffs => !(s.preview.items[i].kind is .Unchanged)
+        }
+        if include && heights.len() < MAX_VLIST_ROWS {
+            s.visible_indices.push(i)
+            heights.push(row_h)
+            heads.push(false)
+        }
+    }
+    s.vlist = ui.VList.from(MAX_VLIST_ROWS, 0, heights, heads, TABLE_VIEW_HEIGHT_PT, TABLE_ROW_HEIGHT_PT * 2.0)
+    if s.visible_indices.len() == 0 {
+        s.selected_visible = .None
+    } else if s.selected_visible is .Some(sel) && sel >= s.visible_indices.len() {
+        s.selected_visible = .Some(0)
+    }
+}
+
+pub fn AppState.reset_for_scan(mut s: AppState) {
+    s.phase = .Scanning
+    s.left_scanned_bytes = 0
+    s.right_scanned_bytes = 0
+    s.elapsed_ms = 0
+    s.counts = bloodcompare_core.Counts {}
+    s.preview.clear()
+    s.visible_indices.clear()
+    s.vlist = make_empty_vlist()
+    s.selected_visible = .None
+    s.error_message = .None
+    s.export_status = .None
+    s.sorted_verified = false
+    s.complete = false
+    s.cancel_requested = false
+    s.export_requested = false
+}
+
+pub fn AppState.apply_diff(mut s: AppState, move d: bloodcompare_core.DiffRecord) {
+    let retained = s.preview.push(d)
+    if retained {
+        let idx = s.preview.items.len() - 1
+        let include = match s.filter {
+            .ChangedOnly => s.preview.items[idx].kind is .Changed
+            .AllDiffs => !(s.preview.items[idx].kind is .Unchanged)
+        }
+        if include && s.visible_indices.len() < MAX_VLIST_ROWS {
+            s.visible_indices.push(idx)
+            let _ = s.vlist.push(TABLE_ROW_HEIGHT_PT, false)
+            if s.selected_visible is .None {
+                s.selected_visible = .Some(0)
+            }
+        }
+    }
+}
+
+pub fn AppState.finish_ok(mut s: AppState, summary: bloodcompare_core.Summary, elapsed_ms: u64) {
+    s.counts = summary.counts
+    s.left_scanned_bytes = summary.left_bytes
+    s.right_scanned_bytes = summary.right_bytes
+    s.elapsed_ms = elapsed_ms
+    s.complete = summary.complete
+    s.sorted_verified = summary.sorted_verified
+    s.phase = if summary.counts.identical() { .Identical } else { .Differences }
+    s.start_requested = false
+    s.cancel_requested = false
+    if s.selected_visible is .None && s.visible_indices.len() > 0 {
+        s.selected_visible = .Some(0)
+    }
+}
+
+pub fn AppState.fail(mut s: AppState, message: str) {
+    s.phase = .Failed
+    s.complete = false
+    s.sorted_verified = false
+    s.error_message = .Some(message.clone())
+    s.start_requested = false
+    s.cancel_requested = false
+}
+
+/// Formats `ms` as `MM:SS.mmm` for the persistent tabular-mono stopwatch.
+pub fn format_stopwatch(ms: u64) -> str {
+    let total_s = ms / 1000
+    let mins = total_s / 60
+    let secs = total_s % 60
+    let millis = ms % 1000
+    let b = std.bytes.Bytes.with_capacity(16)
+    if mins < 10 { b.push_byte('0') }
+    b.push_u64(mins)
+    b.push_byte(':')
+    if secs < 10 { b.push_byte('0') }
+    b.push_u64(secs)
+    b.push_byte('.')
+    if millis < 100 { b.push_byte('0') }
+    if millis < 10 { b.push_byte('0') }
+    b.push_u64(millis)
+    b.into_str_lossy()
+}
+
+/// Formats unsigned integer with thousands separators (e.g. `8400003` -> `"8,400,003"`).
+pub fn format_grouped(n: u64) -> str {
+    let raw = std.bytes.Bytes.with_capacity(24)
+    raw.push_u64(n)
+    let digits = raw.view_of()
+    let out = std.bytes.Bytes.with_capacity(digits.len + 8)
+    for i in 0..digits.len {
+        if i > 0 && (digits.len - i) % 3 == 0 {
+            out.push_byte(',')
+        }
+        out.push_byte(digits[i])
+    }
+    out.into_str_lossy()
+}
+
+/// Formats bytes as compact binary unit string (`KiB`, `MiB`, `GiB`).
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes >= 1_073_741_824 {
+        let whole = bytes / 1_073_741_824
+        let tenths = ((bytes % 1_073_741_824) * 10) / 1_073_741_824
+        "${whole}.${tenths} GiB"
+    } else if bytes >= 1_048_576 {
+        let whole = bytes / 1_048_576
+        let tenths = ((bytes % 1_048_576) * 10) / 1_048_576
+        "${whole}.${tenths} MiB"
+    } else if bytes >= 1024 {
+        let whole = bytes / 1024
+        "${whole} KiB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+/// Encodes retained preview records as valid JSONL evidence text.
+pub fn build_preview_jsonl(s: AppState) -> str {
+    let w = std.json.Writer.with_capacity(1024)
+    for rec in s.preview.items {
+        bloodcompare_core.write_diff_jsonl(mut w, rec)
+    }
+    if s.complete && s.sorted_verified {
+        let summary = bloodcompare_core.Summary {
+            key_column: s.key_col.clone()
+            key_index: 0
+            columns: 0
+            counts: s.counts
+            left_bytes: s.left_scanned_bytes
+            right_bytes: s.right_scanned_bytes
+            emitted_records: s.preview.items.len()
+            report_truncated: s.preview.capped
+            complete: true
+            sorted_verified: true
+        }
+        bloodcompare_core.write_summary_jsonl(mut w, summary, s.preview.capped)
+    }
+    w.finish()
+}
+
+/// Pure state transition handler shared by desktop `ui.app.run` and headless VM tests.
+pub fn update_pure(mut s: AppState, move msg: Msg) {
+    match msg {
+        .SetLeftPath(p) => s.left_path = p
+        .SetRightPath(p) => s.right_path = p
+        .SetKeyCol(k) => s.key_col = k
+        .SetReportPath(p) => s.report_path = p
+        .StartScan => {
+            s.reset_for_scan()
+            s.start_requested = true
+        }
+        .CancelScan => {
+            if s.phase is .Scanning {
+                s.phase = .Cancelled
+                s.complete = false
+                s.sorted_verified = false
+                s.cancel_requested = true
+                s.start_requested = false
+            }
+        }
+        .SetFilter(f) => {
+            s.filter = f
+            s.sync_visible()
+        }
+        .SelectRow(vis_ix) => {
+            if vis_ix < s.visible_indices.len() {
+                s.selected_visible = .Some(vis_ix)
+            }
+        }
+        .JumpFirstDiff => {
+            if s.visible_indices.len() > 0 {
+                s.selected_visible = .Some(0)
+                let _ = s.vlist.scroll_to(0)
+            }
+        }
+        .ScrollRows(dy) => {
+            let _ = s.vlist.scroll_by(dy)
+        }
+        .ExportJsonl => {
+            if s.preview.items.len() > 0 || s.complete {
+                s.export_requested = true
+                s.export_status = .Some("Exporting evidence to ${s.report_path}...")
+            } else {
+                s.export_status = .Some("Nothing to export yet — run a scan first.")
+            }
+        }
+        .Tick | .Quit => {}
+    }
+}

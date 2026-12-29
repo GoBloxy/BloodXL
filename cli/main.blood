@@ -1,0 +1,469 @@
+namespace bloodcompare
+
+priv const IO_CHUNK_BYTES: u64 = 1_048_576
+priv const REPORT_FLUSH_BYTES: u64 = 65_536
+priv const FIXTURE_FLUSH_BYTES: u64 = 262_144
+
+priv fn write_stderr_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn write_stdout_str(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => false
+        e => {
+            std.sys.Stdio.eprintln("bloodcompare: write error: ${e.kind}")
+            false
+        }
+    }
+}
+
+priv fn report_cli_error(msg: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let w = std.json.Writer.with_capacity(256)
+        let _ = w.object() { mut w =>
+            w.field_u64("schema_version", 1)
+            w.field_bool("ok", false)
+            w.field_bool("complete", false)
+            w.field_bool("sorted_verified", false)
+            w.field_str("error", "cli_error")
+            w.field_str("message", msg)
+        }
+        w.newline()
+        write_stdout_str(w.finish())
+    } else {
+        write_stderr_line("bloodcompare: error: $msg")
+    }
+    2u8
+}
+
+priv fn report_core_error(err: bloodcompare_core.Error, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        write_stdout_str(bloodcompare_core.format_error_json(err))
+    } else {
+        write_stderr_line("bloodcompare: error: ${err.message()}")
+    }
+    2u8
+}
+
+priv fn report_io_error(err: std.sys.IoError, json: bool) -> u8 needs { std.sys.Stdio } {
+    report_cli_error("I/O error on \"${err.path}\": ${err.kind}", json)
+}
+
+priv fn format_human_summary(
+    s: bloodcompare_core.Summary,
+    preview: [bloodcompare_core.DiffRecord],
+    elapsed_ms: u64,
+    report_path: Option<str>,
+) -> str {
+    let total_bytes = s.left_bytes + s.right_bytes
+    let mb_per_s: u64 = if elapsed_ms > 0 {
+        (total_bytes * 1000) / (elapsed_ms * 1_048_576)
+    } else {
+        0
+    }
+    let out: str = if s.counts.identical() {
+        "bloodcompare: IDENTICAL (verified to EOF)\n"
+    } else {
+        "bloodcompare: DIFFERENCES FOUND (verified to EOF)\n"
+    }
+    out.push("  key:       ${s.key_column} (column ${s.key_index})\n")
+    out.push("  rows:      left=${s.counts.left_total()} right=${s.counts.right_total()}\n")
+    out.push("  counts:    unchanged=${s.counts.unchanged} changed=${s.counts.changed} added=${s.counts.added} removed=${s.counts.removed}\n")
+    out.push("  bytes:     left=${s.left_bytes} right=${s.right_bytes}\n")
+    out.push("  elapsed:   ${elapsed_ms} ms")
+    if mb_per_s > 0 {
+        out.push(" (~${mb_per_s} MiB/s combined)")
+    }
+    out.push("\n")
+    if preview.len > 0 {
+        let first = preview[0]
+        out.push("  first:     ${first.kind.label()} key=${first.key}")
+        if first.left_row is .Some(lr) { out.push(" left_row=$lr") }
+        if first.right_row is .Some(rr) { out.push(" right_row=$rr") }
+        if first.cells.len() > 0 {
+            let c = first.cells[0]
+            out.push(" ${c.name}: \"${c.left}\" -> \"${c.right}\"")
+        }
+        out.push("\n")
+    }
+    if report_path is .Some(p) {
+        out.push("  report:    $p (${s.emitted_records} records")
+        if s.report_truncated { out.push(", truncated by --limit") }
+        out.push(")\n")
+    }
+    out
+}
+
+priv fn pick_sort_temp_dir(override_dir: Option<str>) -> str needs { std.sys.Env } {
+    if override_dir is .Some(d) {
+        return d.clone()
+    }
+    if std.sys.Env.var("TEMP") is .Some(t) && !t.is_empty() {
+        return std.path.join(t, "bloodcompare-sort")
+    }
+    if std.sys.Env.var("TMP") is .Some(t) && !t.is_empty() {
+        return std.path.join(t, "bloodcompare-sort")
+    }
+    if std.sys.Env.var("TMPDIR") is .Some(t) && !t.is_empty() {
+        return std.path.join(t, "bloodcompare-sort")
+    }
+    ".bloodcompare-tmp"
+}
+
+priv fn run_diff_streaming(
+    left_path: str,
+    right_path: str,
+    args: DiffArgs,
+    t0_ns: u64,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = bloodcompare_core.Options {
+        delimiter: args.delimiter
+        strict_quotes: args.strict_quotes
+        emit_unchanged: args.emit_unchanged
+        limit: args.limit
+    }
+    let rec = try {
+        bloodcompare_core.Reconciler.new(args.key_spec, opts)?
+    } catch {
+        e => return report_core_error(e, args.json)
+    }
+    let left_fd = try {
+        std.sys.Fs.open(left_path, .Read)?
+    } catch {
+        e => return report_io_error(e, args.json)
+    }
+    defer { let _ = try std.sys.Fs.close(move left_fd) }
+    let right_fd = try {
+        std.sys.Fs.open(right_path, .Read)?
+    } catch {
+        e => return report_io_error(e, args.json)
+    }
+    defer { let _ = try std.sys.Fs.close(move right_fd) }
+
+    let out_fd: Option<std.os.Fd> = .None
+    let certified = false
+    defer {
+        match move out_fd {
+            .Some(fd) => { let _ = try std.sys.Fs.close(move fd) }
+            .None => {}
+        }
+        // Fail closed on disk: remove any partial JSONL file if reconciliation did not certify EOF.
+        if !certified && args.out_path is .Some(op) {
+            remove_quiet(op)
+        }
+    }
+    if args.out_path is .Some(op) {
+        let fd = try {
+            std.sys.Fs.open(op, .Truncate)?
+        } catch {
+            e => return report_io_error(e, args.json)
+        }
+        match move out_fd {
+            .Some(prev) => {
+                try {
+                    std.sys.Fs.close(move prev)?
+                } catch {
+                    e => std.sys.Stdio.eprintln("bloodcompare: warning: close failed on \"${e.path}\": ${e.kind}")
+                }
+            }
+            .None => {}
+        }
+        out_fd = .Some(move fd)
+    }
+
+    let lbuf = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    let rbuf = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    let jbuf = std.json.Writer.with_capacity(REPORT_FLUSH_BYTES + 4096)
+    let preview = bloodcompare_core.PreviewBuffer.default()
+    let left_eof = false
+    let right_eof = false
+
+    let summary = loop {
+        let st = try {
+            rec.step()?
+        } catch {
+            e => return report_core_error(e, args.json)
+        }
+        match st {
+            .NeedLeft => {
+                if left_eof {
+                    rec.finish_left()
+                } else {
+                    lbuf.clear()
+                    let n = try {
+                        std.sys.Fs.read_some_max(left_fd, mut lbuf, IO_CHUNK_BYTES)?
+                    } catch {
+                        e => return report_io_error(e, args.json)
+                    }
+                    if n == 0 {
+                        left_eof = true
+                        rec.finish_left()
+                    } else {
+                        rec.feed_left(lbuf.view_of())
+                    }
+                }
+            }
+            .NeedRight => {
+                if right_eof {
+                    rec.finish_right()
+                } else {
+                    rbuf.clear()
+                    let n = try {
+                        std.sys.Fs.read_some_max(right_fd, mut rbuf, IO_CHUNK_BYTES)?
+                    } catch {
+                        e => return report_io_error(e, args.json)
+                    }
+                    if n == 0 {
+                        right_eof = true
+                        rec.finish_right()
+                    } else {
+                        rec.feed_right(rbuf.view_of())
+                    }
+                }
+            }
+            .Emit(d) => {
+                if out_fd is .Some(fd) {
+                    bloodcompare_core.write_diff_jsonl(mut jbuf, d)
+                    if jbuf.len() >= REPORT_FLUSH_BYTES {
+                        let res: Result<(), std.sys.IoError> = try {
+                            std.sys.Fs.write_all(fd, jbuf.view_of())?
+                            Result.Ok(())
+                        } catch {
+                            e => Result.Err(e)
+                        }
+                        if res is .Err(e) {
+                            return report_io_error(e, args.json)
+                        }
+                        jbuf.clear()
+                    }
+                }
+                let _ = preview.push(d)
+            }
+            .Done(s) => break s
+        }
+    }
+
+    if out_fd is .Some(fd) {
+        bloodcompare_core.write_summary_jsonl(mut jbuf, summary, preview.capped)
+        if jbuf.len() > 0 {
+            let res: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.write_all(fd, jbuf.view_of())?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            if res is .Err(e) {
+                return report_io_error(e, args.json)
+            }
+            jbuf.clear()
+        }
+    }
+    certified = true
+    let elapsed_ms = (std.perf.now_ns().saturating_sub(t0_ns)) / 1_000_000
+    if args.json {
+        write_stdout_str(bloodcompare_core.format_summary_json(
+            summary,
+            preview.items.view_of(),
+            preview.capped,
+            elapsed_ms,
+            args.out_path,
+        ))
+    } else {
+        write_stdout_str(format_human_summary(summary, preview.items.view_of(), elapsed_ms, args.out_path))
+    }
+    if summary.counts.identical() { 0u8 } else { 1u8 }
+}
+
+pub fn run_diff(args: DiffArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let t0_ns = std.perf.now_ns()
+    if !args.sort {
+        return run_diff_streaming(args.left_path, args.right_path, args, t0_ns)
+    }
+    let temp_dir = pick_sort_temp_dir(args.sort_dir)
+    let nonce = std.perf.now_ns()
+    let left_sorted = std.path.join(temp_dir, "bloodcompare_left_${nonce}.csv")
+    let right_sorted = std.path.join(temp_dir, "bloodcompare_right_${nonce}.csv")
+    defer {
+        remove_quiet(left_sorted)
+        remove_quiet(right_sorted)
+    }
+    let opts = bloodcompare_core.Options {
+        delimiter: args.delimiter
+        strict_quotes: args.strict_quotes
+        emit_unchanged: args.emit_unchanged
+        limit: args.limit
+    }
+    let lres: Result<(), ()> = try {
+        sort_file_external(
+            SortPaths {
+                input: args.left_path.clone()
+                output: left_sorted.clone()
+                temp_dir: temp_dir.clone()
+                prefix: "left_${nonce}"
+            },
+            .Left,
+            args.key_spec,
+            opts,
+            args.run_bytes,
+        )?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => return report_io_error(std.sys.IoError { path, kind }, args.json)
+        e => return report_core_error(e, args.json)
+    }
+    let _ = lres
+    let rres: Result<(), ()> = try {
+        sort_file_external(
+            SortPaths {
+                input: args.right_path.clone()
+                output: right_sorted.clone()
+                temp_dir: temp_dir.clone()
+                prefix: "right_${nonce}"
+            },
+            .Right,
+            args.key_spec,
+            opts,
+            args.run_bytes,
+        )?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => return report_io_error(std.sys.IoError { path, kind }, args.json)
+        e => return report_core_error(e, args.json)
+    }
+    let _ = rres
+    run_diff_streaming(left_sorted, right_sorted, args, t0_ns)
+}
+
+pub fn run_gen_fixture(args: FixtureArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let t0_ns = std.perf.now_ns()
+    let change_row = args.change_row ?? bloodcompare_core.default_change_row(args.rows)
+    let spec = bloodcompare_core.FixtureSpec {
+        rows: args.rows
+        change_row
+        duplicate_at: args.duplicate_at
+        out_of_order_at: args.out_of_order_at
+    }
+    let mk: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(args.out_dir)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    if mk is .Err(e) {
+        return report_io_error(e, args.json)
+    }
+    let left_path = std.path.join(args.out_dir, "left.csv")
+    let right_path = std.path.join(args.out_dir, "right.csv")
+    let lfd = try {
+        std.sys.Fs.open(left_path, .Truncate)?
+    } catch {
+        e => return report_io_error(e, args.json)
+    }
+    defer { let _ = try std.sys.Fs.close(move lfd) }
+    let rfd = try {
+        std.sys.Fs.open(right_path, .Truncate)?
+    } catch {
+        e => return report_io_error(e, args.json)
+    }
+    defer { let _ = try std.sys.Fs.close(move rfd) }
+
+    let lbuf = std.bytes.Bytes.with_capacity(FIXTURE_FLUSH_BYTES + 1024)
+    let rbuf = std.bytes.Bytes.with_capacity(FIXTURE_FLUSH_BYTES + 1024)
+    lbuf.push_str(bloodcompare_core.FIXTURE_HEADER)
+    rbuf.push_str(bloodcompare_core.FIXTURE_HEADER)
+    let left_bytes: u64 = 0
+    let right_bytes: u64 = 0
+
+    for row in 1..=args.rows {
+        bloodcompare_core.push_fixture_row(mut lbuf, row, spec, .Left)
+        bloodcompare_core.push_fixture_row(mut rbuf, row, spec, .Right)
+        if lbuf.len() >= FIXTURE_FLUSH_BYTES {
+            left_bytes += lbuf.len()
+            let lw: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(lfd, lbuf.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+            if lw is .Err(e) { return report_io_error(e, args.json) }
+            lbuf.clear()
+        }
+        if rbuf.len() >= FIXTURE_FLUSH_BYTES {
+            right_bytes += rbuf.len()
+            let rw: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(rfd, rbuf.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+            if rw is .Err(e) { return report_io_error(e, args.json) }
+            rbuf.clear()
+        }
+    }
+    if lbuf.len() > 0 {
+        left_bytes += lbuf.len()
+        let lw: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(lfd, lbuf.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+        if lw is .Err(e) { return report_io_error(e, args.json) }
+    }
+    if rbuf.len() > 0 {
+        right_bytes += rbuf.len()
+        let rw: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(rfd, rbuf.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }
+        if rw is .Err(e) { return report_io_error(e, args.json) }
+    }
+    let sku_buf = std.bytes.Bytes.new()
+    bloodcompare_core.push_sku_8(mut sku_buf, change_row)
+    let change_sku = sku_buf.into_str_lossy()
+    let elapsed_ms = (std.perf.now_ns().saturating_sub(t0_ns)) / 1_000_000
+    if args.json {
+        let w = std.json.Writer.with_capacity(512)
+        let _ = w.object() { mut w =>
+            w.field_u64("schema_version", 1)
+            w.field_bool("ok", true)
+            w.field_u64("rows", args.rows)
+            w.field_str("left_path", left_path)
+            w.field_str("right_path", right_path)
+            w.field_u64("left_bytes", left_bytes)
+            w.field_u64("right_bytes", right_bytes)
+            w.field_u64("change_row", change_row)
+            w.field_str("change_sku", change_sku)
+            w.field_str("old_price", bloodcompare_core.FIXTURE_LEFT_PRICE)
+            w.field_str("new_price", bloodcompare_core.FIXTURE_RIGHT_PRICE)
+            w.field_u64("elapsed_ms", elapsed_ms)
+        }
+        w.newline()
+        write_stdout_str(w.finish())
+    } else {
+        write_stdout_str(
+            "generated ${args.rows} rows in ${elapsed_ms} ms\n"
+        )
+        write_stdout_str("  left:   $left_path ($left_bytes bytes)\n")
+        write_stdout_str("  right:  $right_path ($right_bytes bytes)\n")
+        write_stdout_str("  change: row $change_row sku=$change_sku price ${bloodcompare_core.FIXTURE_LEFT_PRICE} -> ${bloodcompare_core.FIXTURE_RIGHT_PRICE}\n")
+    }
+    0u8
+}
+
+pub fn exec(raw_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cmd = try {
+        parse_args(raw_args)?
+    } catch {
+        e => {
+            let wants_json = false
+            for a in raw_args {
+                if a == "--json" { wants_json = true }
+            }
+            return report_cli_error(e.message, wants_json)
+        }
+    }
+    match cmd {
+        .Help => {
+            write_stdout_str(usage_text())
+            0u8
+        }
+        .Version => {
+            write_stdout_str("bloodcompare ${bloodcompare_core.VERSION}\n")
+            0u8
+        }
+        .Diff(args) => run_diff(args)
+        .GenFixture(args) => run_gen_fixture(args)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    exec(args.view_of())
+}

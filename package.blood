@@ -1,0 +1,12 @@
+/// `bloodcompare`: constant-memory 10-million-row keyed CSV export reconciler CLI.
+Package {
+    name: "bloodcompare"
+    version: "0.1.0"
+    src: "cli"
+    entry: "bloodcompare.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bloodcompare_core" }
+    ]
+}

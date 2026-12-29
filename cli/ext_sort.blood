@@ -1,0 +1,259 @@
+namespace bloodcompare
+
+priv const SORT_READ_CHUNK: u64 = 262_144
+priv const SORT_WRITE_FLUSH: u64 = 262_144
+
+priv fn write_run_file(
+    path: str,
+    rows: [bloodcompare_core.SortRecord],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let buf = std.bytes.Bytes.with_capacity(SORT_WRITE_FLUSH + 4096)
+    for item in rows {
+        buf.push_bytes(item.line.view_of())
+        if buf.len() >= SORT_WRITE_FLUSH {
+            std.sys.Fs.write_all(fd, buf.view_of())?
+            buf.clear()
+        }
+    }
+    if buf.len() > 0 {
+        std.sys.Fs.write_all(fd, buf.view_of())?
+    }
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => true
+        e => {
+            std.sys.Stdio.eprintln("bloodcompare: warning: failed to remove \"${e.path}\": ${e.kind}")
+            false
+        }
+    }
+}
+
+priv fn resolve_key_for_sort(
+    spec: bloodcompare_core.KeySpec,
+    headers: [str],
+    side: bloodcompare_core.Side,
+) -> u64 fails { bloodcompare_core.Error } {
+    match spec {
+        .Index(ix) => {
+            if ix >= headers.len {
+                fail .KeyColumnNotFound { side, spec: "$ix" }
+            }
+            ix
+        }
+        .Name(name) => {
+            for i in 0..headers.len {
+                if headers[i] == name { return i }
+            }
+            fail .KeyColumnNotFound { side, spec: name.clone() }
+        }
+    }
+}
+
+priv fn merge_group_files(
+    input_paths: [str],
+    out_path: str,
+    header_line: Option<[u8]>,
+    key_index: u64,
+    opts: bloodcompare_core.Options,
+) needs { std.sys.Fs } fails { bloodcompare_core.Error, std.sys.IoError } {
+    let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    defer {
+        std.Vec.drain_with<std.os.Fd>(move fds) { move fd =>
+            let _ = try std.sys.Fs.close(move fd)
+        }
+    }
+    for p in input_paths {
+        let fd = std.sys.Fs.open(p, .Read)?
+        std.Vec.push_linear<std.os.Fd>(mut fds, move fd)
+    }
+    let merger = bloodcompare_core.KWayMerger.new(input_paths.len, key_index, opts)?
+    let out_fd = std.sys.Fs.open(out_path, .Truncate)?
+    defer { let _ = try std.sys.Fs.close(move out_fd) }
+    let read_buf = std.bytes.Bytes.with_capacity(SORT_READ_CHUNK)
+    let out_buf = std.bytes.Bytes.with_capacity(SORT_WRITE_FLUSH + 4096)
+    if header_line is .Some(hdr) {
+        out_buf.push_bytes(hdr)
+    }
+    let eofs: Vec<bool> = Vec.filled(input_paths.len, false)
+    loop {
+        match merger.step()? {
+            .NeedRun(idx) => {
+                if eofs[idx] {
+                    merger.finish_run(idx)
+                } else {
+                    read_buf.clear()
+                    let n = std.sys.Fs.read_some_max(fds[idx], mut read_buf, SORT_READ_CHUNK)?
+                    if n == 0 {
+                        eofs[idx] = true
+                        merger.finish_run(idx)
+                    } else {
+                        merger.feed_run(idx, read_buf.view_of())
+                    }
+                }
+            }
+            .Emit(line) => {
+                out_buf.push_bytes(line.view_of())
+                if out_buf.len() >= SORT_WRITE_FLUSH {
+                    std.sys.Fs.write_all(out_fd, out_buf.view_of())?
+                    out_buf.clear()
+                }
+            }
+            .Done => break
+        }
+    }
+    if out_buf.len() > 0 {
+        std.sys.Fs.write_all(out_fd, out_buf.view_of())?
+    }
+}
+
+/// Grouped file paths for [[sort_file_external]] so distinct roles cannot be transposed.
+pub struct SortPaths {
+    pub input: str
+    pub output: str
+    pub temp_dir: str
+    pub prefix: str
+}
+
+/// Externally sorts `paths.input` by `key_spec` into `paths.output` using bounded run chunks
+/// (`run_bytes`) and multi-pass k-way streaming merge (`<= 32` open files per pass).
+/// Cleans up every intermediate run file on both success and failure.
+pub fn sort_file_external(
+    paths: SortPaths,
+    side: bloodcompare_core.Side,
+    key_spec: bloodcompare_core.KeySpec,
+    opts: bloodcompare_core.Options,
+    run_bytes: u64,
+) needs { std.sys.Fs, std.sys.Stdio } fails { bloodcompare_core.Error, std.sys.IoError } {
+    bloodcompare_core.validate_options(opts)?
+    std.sys.Fs.make_dir_all(paths.temp_dir)?
+    let in_fd = std.sys.Fs.open(paths.input, .Read)?
+    defer { let _ = try std.sys.Fs.close(move in_fd) }
+
+    let run_paths: Vec<str> = []
+    defer {
+        for ri in 0u64..run_paths.len() {
+            let _ = remove_quiet(run_paths[ri])
+        }
+    }
+
+    let rs = bloodcompare_core.RecordStream.new(side, opts)
+    let read_buf = std.bytes.Bytes.with_capacity(SORT_READ_CHUNK)
+    let row_buf = bloodcompare_core.RowBuf.new()
+    let header_buf = bloodcompare_core.RowBuf.new()
+    let header_line = std.bytes.Bytes.with_capacity(256)
+    let headers: Vec<str> = []
+    let key_index: u64 = 0
+    let have_header = false
+    let in_eof = false
+
+    let chunk_rows: Vec<bloodcompare_core.SortRecord> = []
+    let chunk_bytes: u64 = 0
+    let effective_limit = if run_bytes < 1024 { 1024 } else { run_bytes }
+
+    loop {
+        if !have_header {
+            match rs.next_record(mut header_buf)? {
+                .NeedMore => {
+                    if in_eof { fail bloodcompare_core.Error.EmptyFile { side } }
+                    read_buf.clear()
+                    let n = std.sys.Fs.read_some_max(in_fd, mut read_buf, SORT_READ_CHUNK)?
+                    if n == 0 {
+                        in_eof = true
+                        rs.finish()
+                    } else {
+                        rs.feed(read_buf.view_of())
+                    }
+                    continue
+                }
+                .Eof => fail bloodcompare_core.Error.EmptyFile { side }
+                .Row => {
+                    headers = header_buf.to_strings(side)?
+                    key_index = resolve_key_for_sort(key_spec, headers.view_of(), side)?
+                    bloodcompare_core.encode_row_canonical(header_buf, opts, mut header_line)
+                    have_header = true
+                }
+            }
+        }
+        match rs.next_record(mut row_buf)? {
+            .NeedMore => {
+                if in_eof { break }
+                read_buf.clear()
+                let n = std.sys.Fs.read_some_max(in_fd, mut read_buf, SORT_READ_CHUNK)?
+                if n == 0 {
+                    in_eof = true
+                    rs.finish()
+                } else {
+                    rs.feed(read_buf.view_of())
+                }
+            }
+            .Eof => break
+            .Row => {
+                if row_buf.len() != headers.len() {
+                    fail bloodcompare_core.Error.ColumnCountMismatch {
+                        side
+                        row: row_buf.row
+                        line: row_buf.line
+                        expected: headers.len()
+                        actual: row_buf.len()
+                        byte_offset: row_buf.byte_offset
+                    }
+                }
+                let sr = bloodcompare_core.sort_record_from_row(row_buf, key_index, opts)
+                chunk_bytes += sr.approx_bytes()
+                chunk_rows.push(sr)
+                if chunk_bytes >= effective_limit {
+                    bloodcompare_core.sort_chunk(mut chunk_rows)
+                    let rpath = std.path.join(paths.temp_dir, "${paths.prefix}_run_${run_paths.len()}.csv")
+                    write_run_file(rpath, chunk_rows.view_of())?
+                    run_paths.push(rpath)
+                    chunk_rows.clear()
+                    chunk_bytes = 0
+                }
+            }
+        }
+    }
+    if chunk_rows.len() > 0 {
+        bloodcompare_core.sort_chunk(mut chunk_rows)
+        let rpath = std.path.join(paths.temp_dir, "${paths.prefix}_run_${run_paths.len()}.csv")
+        write_run_file(rpath, chunk_rows.view_of())?
+        run_paths.push(rpath)
+        chunk_rows.clear()
+    }
+    if run_paths.len() == 0 {
+        let empty_fd = std.sys.Fs.open(paths.output, .Truncate)?
+        defer { let _ = try std.sys.Fs.close(move empty_fd) }
+        std.sys.Fs.write_all(empty_fd, header_line.view_of())?
+        return
+    }
+    if run_paths.len() == 1 {
+        let single_slice: [str] = run_paths.view_of()[0..1]
+        merge_group_files(single_slice, paths.output, .Some(header_line.view_of()), key_index, opts)?
+        return
+    }
+    let plan = bloodcompare_core.plan_merge_passes(run_paths.len(), bloodcompare_core.DEFAULT_MAX_MERGE_FANIN)
+    for gi in 0..plan.len() {
+        let g = plan[gi]
+        let is_final = gi + 1 == plan.len()
+        let group_paths: Vec<str> = []
+        for idx in g.start..g.end {
+            group_paths.push(run_paths[idx].clone())
+        }
+        if is_final {
+            merge_group_files(group_paths.view_of(), paths.output, .Some(header_line.view_of()), key_index, opts)?
+        } else {
+            let next_path = std.path.join(paths.temp_dir, "${paths.prefix}_run_${g.out_run}.csv")
+            merge_group_files(group_paths.view_of(), next_path, .None, key_index, opts)?
+            run_paths.push(next_path)
+        }
+        for idx in g.start..g.end {
+            let _ = remove_quiet(run_paths[idx])
+        }
+    }
+}

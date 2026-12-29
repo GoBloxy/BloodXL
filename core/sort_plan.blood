@@ -1,0 +1,268 @@
+namespace bloodcompare_core
+
+/// One buffered record queued for bounded external chunk sorting.
+/// Stores its raw key bytes alongside the canonical RFC-4180 LF-terminated line.
+pub struct SortRecord {
+    pub key: Vec<u8>
+    pub line: Vec<u8>
+}
+
+pub fn SortRecord.approx_bytes(r: SortRecord) -> u64 {
+    64 + r.key.len() + r.line.len()
+}
+
+/// Encodes one decoded [[RowBuf]] as a canonical LF-terminated CSV record.
+pub fn encode_row_canonical(row: RowBuf, opts: Options, mut out: std.bytes.Bytes) {
+    let csv_opts = opts.csv_options()
+    for i in 0..row.len() {
+        if i > 0 { out.push_byte(opts.delimiter) }
+        csv.write_field(mut out, row.field(i), csv_opts)
+    }
+    out.push_byte('\n')
+}
+
+/// Builds a [[SortRecord]] from a validated data row.
+pub fn sort_record_from_row(row: RowBuf, key_index: u64, opts: Options) -> SortRecord {
+    let key_buf = std.bytes.Bytes.with_capacity(row.field(key_index).len)
+    key_buf.push_bytes(row.field(key_index))
+    let line_buf = std.bytes.Bytes.with_capacity(128)
+    encode_row_canonical(row, opts, mut line_buf)
+    SortRecord {
+        key: std.bytes.Bytes.into_vec(move key_buf)
+        line: std.bytes.Bytes.into_vec(move line_buf)
+    }
+}
+
+/// Sorts a bounded chunk of records strictly ascending by raw bytewise key.
+/// Duplicates are preserved in order so the final reconciler rejects them cleanly.
+pub fn sort_chunk(mut rows: Vec<SortRecord>) {
+    rows.sort_by { a, b =>
+        cmp_bytes(a.key.view_of(), b.key.view_of())
+    }
+}
+
+/// One merge step reducing run indices `start..end` into a single output run.
+@derive(Copy, Eq, Show)
+pub struct MergeGroup {
+    pub start: u64
+    pub end: u64
+    pub out_run: u64
+}
+
+/// Pure multi-pass k-way merge plan keeping open descriptors `<= max_fanin`.
+pub fn plan_merge_passes(num_runs: u64, max_fanin: u64) -> Vec<MergeGroup> {
+    let groups: Vec<MergeGroup> = []
+    if num_runs <= 1 { return groups }
+    let fanin = if max_fanin < 2 { 2 } else { max_fanin }
+    let live_start: u64 = 0
+    let live_end: u64 = num_runs
+    let next_id: u64 = num_runs
+    while live_end - live_start > 1 {
+        let pass_end = live_end
+        let cursor = live_start
+        let emitted_start = next_id
+        while cursor < pass_end {
+            let rem = pass_end - cursor
+            let take = if rem < fanin { rem } else { fanin }
+            let g_end = cursor + take
+            if take == 1 && cursor == live_start && pass_end - live_start == 1 {
+                break
+            }
+            groups.push(MergeGroup {
+                start: cursor
+                end: g_end
+                out_run: next_id
+            })
+            next_id += 1
+            cursor = g_end
+        }
+        live_start = emitted_start
+        live_end = next_id
+    }
+    groups
+}
+
+/// One step yielded by the pure bounded [[KWayMerger]].
+pub enum MergeStep {
+    NeedRun(u64)
+    Emit(Vec<u8>)
+    Done
+}
+
+priv struct RunSlot {
+    stream: RecordStream
+    row: RowBuf
+    has_row: bool = false
+    eof: bool = false
+}
+
+/// Pure bounded-memory k-way streaming merge over `k` sorted headerless CSV runs.
+/// Emits canonical LF-terminated CSV lines in bytewise key order.
+/// Duplicate keys are preserved so downstream reconciliation fails closed cleanly.
+pub struct KWayMerger {
+    priv opts: Options
+    priv key_index: u64
+    priv slots: Vec<RunSlot>
+    priv scratch: std.bytes.Bytes
+}
+
+pub fn KWayMerger.new(run_count: u64, key_index: u64, opts: Options) -> KWayMerger fails { Error } {
+    validate_options(opts)?
+    let slots: Vec<RunSlot> = Vec.with_capacity<RunSlot>(run_count)
+    for _ in 0..run_count {
+        slots.push(RunSlot {
+            stream: RecordStream.new(.Left, opts)
+            row: RowBuf.new()
+        })
+    }
+    KWayMerger {
+        opts
+        key_index
+        slots
+        scratch: std.bytes.Bytes.with_capacity(256)
+    }
+}
+
+pub fn KWayMerger.feed_run(mut m: KWayMerger, idx: u64, chunk: [u8]) {
+    m.slots[idx].stream.feed(chunk)
+}
+
+pub fn KWayMerger.finish_run(mut m: KWayMerger, idx: u64) {
+    m.slots[idx].stream.finish()
+}
+
+pub fn KWayMerger.step(mut m: KWayMerger) -> MergeStep fails { Error } {
+    // Ensure every non-EOF slot holds its next decoded record before choosing the minimum key.
+    for i in 0..m.slots.len() {
+        if !m.slots[i].has_row && !m.slots[i].eof {
+            match m.slots[i].stream.next_data_record(mut m.slots[i].row)? {
+                .NeedMore => return .NeedRun(i)
+                .Eof => m.slots[i].eof = true
+                .Row => {
+                    if m.key_index >= m.slots[i].row.len() {
+                        fail .MissingKeyField {
+                            side: .Left
+                            row: m.slots[i].row.row
+                            line: m.slots[i].row.line
+                            key_column: m.key_index
+                            columns: m.slots[i].row.len()
+                            byte_offset: m.slots[i].row.byte_offset
+                        }
+                    }
+                    m.slots[i].has_row = true
+                }
+            }
+        }
+    }
+    let best: Option<u64> = .None
+    for i in 0..m.slots.len() {
+        if !m.slots[i].has_row { continue }
+        match best {
+            .None => best = .Some(i)
+            .Some(b) => {
+                let ki = m.slots[i].row.field(m.key_index)
+                let kb = m.slots[b].row.field(m.key_index)
+                if cmp_bytes(ki, kb) is .Less {
+                    best = .Some(i)
+                }
+            }
+        }
+    }
+    let .Some(winner) = best else { return .Done }
+    m.scratch.clear()
+    encode_row_canonical(m.slots[winner].row, m.opts, mut m.scratch)
+    m.slots[winner].has_row = false
+    let line_buf = std.bytes.Bytes.with_capacity(m.scratch.len())
+    line_buf.push_bytes(m.scratch.view_of())
+    .Emit(std.bytes.Bytes.into_vec(move line_buf))
+}
+
+/// Convenience helper sorting and merging an in-memory CSV slice into canonical sorted CSV bytes
+/// using bounded chunk size `max_run_bytes` (used by unit tests and differential checks).
+pub fn sort_csv_slice(
+    input: [u8],
+    key_spec: KeySpec,
+    opts: Options,
+    max_run_bytes: u64,
+) -> Vec<u8> fails { Error } {
+    validate_options(opts)?
+    let rs = RecordStream.new(.Left, opts)
+    rs.feed(input)
+    rs.finish()
+    let header_buf = RowBuf.new()
+    if !(rs.next_record(mut header_buf)? is .Row) {
+        fail .EmptyFile { side: .Left }
+    }
+    let header_names = header_buf.to_strings(.Left)?
+    let (key_index, _) = resolve_key_index(key_spec, header_names.view_of(), .Left)?
+    let runs: Vec<Vec<u8>> = []
+    let chunk_rows: Vec<SortRecord> = []
+    let chunk_bytes: u64 = 0
+    let row_buf = RowBuf.new()
+    let run_out = std.bytes.Bytes.with_capacity(4096)
+    let limit = if max_run_bytes == 0 { 1024 } else { max_run_bytes }
+    loop {
+        match rs.next_record(mut row_buf)? {
+            .NeedMore | .Eof => break
+            .Row => {
+                if row_buf.len() != header_names.len() {
+                    fail .ColumnCountMismatch {
+                        side: .Left
+                        row: row_buf.row
+                        line: row_buf.line
+                        expected: header_names.len()
+                        actual: row_buf.len()
+                        byte_offset: row_buf.byte_offset
+                    }
+                }
+                let sr = sort_record_from_row(row_buf, key_index, opts)
+                chunk_bytes += sr.approx_bytes()
+                chunk_rows.push(sr)
+                if chunk_bytes >= limit {
+                    sort_chunk(mut chunk_rows)
+                    run_out.clear()
+                    for item in chunk_rows {
+                        run_out.push_bytes(item.line.view_of())
+                    }
+                    let owned = std.bytes.Bytes.with_capacity(run_out.len())
+                    owned.push_bytes(run_out.view_of())
+                    runs.push(std.bytes.Bytes.into_vec(move owned))
+                    chunk_rows.clear()
+                    chunk_bytes = 0
+                }
+            }
+        }
+    }
+    if chunk_rows.len() > 0 {
+        sort_chunk(mut chunk_rows)
+        run_out.clear()
+        for item in chunk_rows {
+            run_out.push_bytes(item.line.view_of())
+        }
+        let owned = std.bytes.Bytes.with_capacity(run_out.len())
+        owned.push_bytes(run_out.view_of())
+        runs.push(std.bytes.Bytes.into_vec(move owned))
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len)
+    encode_row_canonical(header_buf, opts, mut out)
+    if runs.len() == 0 {
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if runs.len() == 1 {
+        out.push_bytes(runs[0].view_of())
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let merger = KWayMerger.new(runs.len(), key_index, opts)?
+    for i in 0..runs.len() {
+        merger.feed_run(i, runs[i].view_of())
+        merger.finish_run(i)
+    }
+    loop {
+        match merger.step()? {
+            .NeedRun(idx) => merger.finish_run(idx)
+            .Emit(line) => out.push_bytes(line.view_of())
+            .Done => break
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

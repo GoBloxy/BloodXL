@@ -1,0 +1,64 @@
+namespace bloodcompare_core
+
+/// Bounded in-memory accumulator for GUI preview tables and `--json` summary previews.
+/// Caps both retained record count and estimated heap bytes.
+pub struct PreviewBuffer {
+    pub max_records: u64
+    pub max_bytes: u64
+    pub items: Vec<DiffRecord>
+    pub approx_bytes: u64 = 0
+    pub total_seen: u64 = 0
+    pub capped: bool = false
+}
+
+pub fn PreviewBuffer.new(max_records: u64, max_bytes: u64) -> PreviewBuffer {
+    PreviewBuffer {
+        max_records
+        max_bytes
+        items: Vec.with_capacity<DiffRecord>(if max_records < 64 { max_records } else { 64 })
+    }
+}
+
+pub fn PreviewBuffer.default() -> PreviewBuffer {
+    PreviewBuffer.new(DEFAULT_MAX_PREVIEW_CHANGES, DEFAULT_MAX_PREVIEW_BYTES)
+}
+
+pub fn PreviewBuffer.clear(mut p: PreviewBuffer) {
+    p.items.clear()
+    p.approx_bytes = 0
+    p.total_seen = 0
+    p.capped = false
+}
+
+pub fn PreviewBuffer.len(p: PreviewBuffer) -> u64 {
+    p.items.len()
+}
+
+pub fn PreviewBuffer.is_empty(p: PreviewBuffer) -> bool {
+    p.items.is_empty()
+}
+
+priv fn estimate_record_bytes(rec: DiffRecord) -> u64 {
+    let total: u64 = 128 + rec.key.len()
+    for cell in rec.cells {
+        total += 64 + cell.name.len() + cell.left.len() + cell.right.len()
+    }
+    total
+}
+
+/// Attempts to retain `rec`; returns `false` and marks `capped` if either bound would be exceeded.
+pub fn PreviewBuffer.push(mut p: PreviewBuffer, move rec: DiffRecord) -> bool {
+    p.total_seen += 1
+    if p.items.len() >= p.max_records {
+        p.capped = true
+        return false
+    }
+    let cost = estimate_record_bytes(rec)
+    if p.approx_bytes.saturating_add(cost) > p.max_bytes {
+        p.capped = true
+        return false
+    }
+    p.approx_bytes += cost
+    p.items.push(rec)
+    true
+}

@@ -1,0 +1,83 @@
+namespace bloodcompare_core
+
+pub const FIXTURE_HEADER: str = "sku,name,category,currency,price,stock,updated_at,vendor_code\n"
+pub const FIXTURE_LAUNCH_ROWS: u64 = 10_000_000
+pub const FIXTURE_LAUNCH_TARGET: u64 = 8_400_003
+pub const FIXTURE_LEFT_PRICE: str = "19.99"
+pub const FIXTURE_RIGHT_PRICE: str = "199.99"
+pub const FIXTURE_MAX_ROWS: u64 = 99_999_999
+
+/// Configuration for deterministic price-catalog CSV export pair generation.
+@derive(Copy, Eq, Show)
+pub struct FixtureSpec {
+    pub rows: u64
+    pub change_row: u64
+    pub duplicate_at: Option<u64> = .None
+    pub out_of_order_at: Option<u64> = .None
+}
+
+/// Computes the default planted-change 1-based data row:
+/// `8,400,003` (`sku = 08400003`) whenever `rows >= 8,400,003`, otherwise ~84% through the file.
+pub fn default_change_row(rows: u64) -> u64 {
+    if rows == 0 {
+        0
+    } else if rows >= FIXTURE_LAUNCH_TARGET {
+        FIXTURE_LAUNCH_TARGET
+    } else {
+        let r = (rows * 84) / 100
+        if r == 0 { 1 } else { r }
+    }
+}
+
+/// Appends an 8-digit zero-padded string SKU (e.g. `8_400_003` -> `"08400003"`).
+pub fn push_sku_8(mut out: std.bytes.Bytes, n: u64) {
+    let div: u64 = 10_000_000
+    let rem = n
+    for _ in 0..8 {
+        let d = (rem / div) % 10
+        out.push_byte('0' + d.to_u8())
+        div = div / 10
+    }
+}
+
+priv fn push_digits_4(mut out: std.bytes.Bytes, n: u64) {
+    let div: u64 = 1_000
+    for _ in 0..4 {
+        let d = (n / div) % 10
+        out.push_byte('0' + d.to_u8())
+        div = div / 10
+    }
+}
+
+priv fn fixture_sku_for_row(row: u64, spec: FixtureSpec, side: Side) -> u64 {
+    if side is .Right {
+        if spec.duplicate_at is .Some(d) && row == d && row > 1 {
+            return row - 1
+        }
+        if spec.out_of_order_at is .Some(o) && row == o && row > 1 {
+            return row - 2
+        }
+    }
+    row
+}
+
+/// Appends one ~200-byte deterministic CSV price-catalog row (LF-terminated) to `out`.
+/// Includes a quoted comma in `name` so the fixture exercises RFC-4180 quoting end-to-end.
+pub fn push_fixture_row(mut out: std.bytes.Bytes, row: u64, spec: FixtureSpec, side: Side) {
+    let sku = fixture_sku_for_row(row, spec, side)
+    let is_changed = side is .Right && row == spec.change_row
+    let price: str = if is_changed { FIXTURE_RIGHT_PRICE } else { FIXTURE_LEFT_PRICE }
+    let variant = row % 1_000
+    let stock = 100 + (row % 899)
+    let vendor = 1 + (row % 24)
+    push_sku_8(mut out, sku)
+    out.push_str(",\"Precision Bearings, Series ")
+    push_digits_4(mut out, variant)
+    out.push_str(" - Industrial Replacement Assembly for Heavy-Duty Conveyor Drives and Automated Sorting Equipment\",Hardware-Industrial-Supply,USD,")
+    out.push_str(price)
+    out.push_byte(',')
+    push_digits_4(mut out, stock)
+    out.push_str(",2026-12-29T00:00:00Z,VND-")
+    push_digits_4(mut out, vendor)
+    out.push_byte('\n')
+}

@@ -1,0 +1,162 @@
+namespace bloodcompare
+
+test "CLI parser handles diff, gen-fixture, help, version, and invalid args" {
+    let h = parse_args(["--help"])?
+    assert h is .Help
+    let v = parse_args(["--version"])?
+    assert v is .Version
+
+    let d = parse_args(["diff", "a.csv", "b.csv", "--key", "sku", "--out", "r.jsonl", "--json", "--sort", "--limit", "5"])?
+    assert d is .Diff(da)
+        && da.left_path == "a.csv"
+        && da.right_path == "b.csv"
+        && da.key_spec == .Name("sku")
+        && da.out_path == .Some("r.jsonl")
+        && da.json
+        && da.sort
+        && da.limit == .Some(5)
+
+    let di = parse_args(["diff", "a.csv", "b.csv", "--key", "0"])?
+    assert di is .Diff(da2) && da2.key_spec == .Index(0)
+
+    let gf = parse_args(["gen-fixture", "--rows", "100", "--out-dir", "out", "--duplicate-at", "99"])?
+    assert gf is .GenFixture(fa) && fa.rows == 100 && fa.duplicate_at == .Some(99)
+
+    let bad = try {
+        let _ = parse_args(["diff", "a.csv", "b.csv"])?
+        false
+    } catch {
+        CliError { .. } => true
+    }
+    assert bad
+}
+
+test "CLI parser handles explicit key flags, delimiters, fixture bounds, and usage text" {
+    let kn = parse_args(["diff", "l.csv", "r.csv", "--key-name", "0", "--delimiter", "\\t", "--permissive-quotes"])?
+    assert kn is .Diff(da)
+        && da.key_spec == .Name("0")
+        && da.delimiter == '\t'
+        && !da.strict_quotes
+
+    let ki = parse_args(["diff", "l.csv", "r.csv", "--key-index", "3", "--include-unchanged"])?
+    assert ki is .Diff(da2) && da2.key_spec == .Index(3) && da2.emit_unchanged
+
+    let bad_rows = try {
+        let _ = parse_args(["gen-fixture", "--rows", "0", "--out-dir", "out"])?
+        false
+    } catch {
+        CliError { .. } => true
+    }
+    assert bad_rows
+
+    let bad_delim = try {
+        let _ = parse_args(["diff", "l.csv", "r.csv", "--key", "sku", "--delimiter", "ab"])?
+        false
+    } catch {
+        CliError { .. } => true
+    }
+    assert bad_delim
+
+    let bad_cmd = try {
+        let _ = parse_args(["bogus"])?
+        false
+    } catch {
+        CliError { .. } => true
+    }
+    assert bad_cmd
+
+    assert usage_text().contains("EXIT CODES:")
+}
+
+@tag("native")
+test "end-to-end gen-fixture and diff return 1 on change, 0 on identical, and 2 on duplicate EOF" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let dir = "/demo"
+        let rc_gen = exec(["gen-fixture", "--rows", "50", "--out-dir", dir.clone(), "--json"])
+        assert rc_gen == 0u8
+
+        let left = std.path.join(dir, "left.csv")
+        let right = std.path.join(dir, "right.csv")
+        let report = std.path.join(dir, "report.jsonl")
+
+        let rc_diff = exec(["diff", left.clone(), right.clone(), "--key", "sku", "--out", report.clone(), "--json"])
+        assert rc_diff == 1u8
+        assert std.sys.Fs.exists(report)?
+        let jsonl = std.sys.Fs.read_text(report)?
+        assert jsonl.contains("\"kind\":\"changed\"")
+        assert jsonl.contains("\"old\":\"19.99\"")
+        assert jsonl.contains("\"new\":\"199.99\"")
+        assert jsonl.contains("\"kind\":\"summary\"")
+        assert jsonl.contains("\"complete\":true")
+
+        let rc_same = exec(["diff", left.clone(), left.clone(), "--key", "sku", "--json"])
+        assert rc_same == 0u8
+
+        // Negative proof fixture: duplicate key near EOF must exit 2 and remove partial report.
+        let bad_dir = "/bad"
+        let rc_bad_gen = exec(["gen-fixture", "--rows", "30", "--out-dir", bad_dir.clone(), "--duplicate-at", "29"])
+        assert rc_bad_gen == 0u8
+        let bad_report = std.path.join(bad_dir, "partial.jsonl")
+        let rc_dup = exec([
+            "diff",
+            std.path.join(bad_dir, "left.csv"),
+            std.path.join(bad_dir, "right.csv"),
+            "--key",
+            "sku",
+            "--out",
+            bad_report.clone(),
+            "--json",
+        ])
+        assert rc_dup == 2u8
+        assert !(std.sys.Fs.exists(bad_report)?)
+    }
+}
+
+@tag("native")
+test "end-to-end --sort runs bounded k-way merge on unsorted exports and still rejects duplicates" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/sort")?
+        let left = "sku,name,price\n0005,E,5.00\n0001,\"A,1\",1.00\n0003,\"C\nline\",3.00\n0004,D,4.00\n0002,B,2.00\n"
+        let right = "sku,name,price\n0002,B,20.00\n0004,D,4.00\n0001,\"A,1\",1.00\n0005,E,5.00\n0003,\"C\nline\",3.00\n"
+        std.sys.write_text("/sort/l.csv", left)?
+        std.sys.write_text("/sort/r.csv", right)?
+        let rc = exec([
+            "diff",
+            "/sort/l.csv",
+            "/sort/r.csv",
+            "--key",
+            "sku",
+            "--sort",
+            "--sort-dir",
+            "/sort/tmp",
+            "--run-bytes",
+            "1024",
+            "--out",
+            "/sort/out.jsonl",
+            "--json",
+        ])
+        assert rc == 1u8
+        let report = std.sys.Fs.read_text("/sort/out.jsonl")?
+        assert report.contains("\"key\":\"0002\"")
+        assert report.contains("\"old\":\"2.00\"")
+        assert report.contains("\"new\":\"20.00\"")
+
+        // Duplicate key in unsorted export must still fail closed after sorting.
+        let right_dup = "sku,name,price\n0002,B,20.00\n0004,D,4.00\n0002,B2,21.00\n0005,E,5.00\n0003,\"C\nline\",3.00\n"
+        std.sys.write_text("/sort/r_dup.csv", right_dup)?
+        let rc_dup = exec([
+            "diff",
+            "/sort/l.csv",
+            "/sort/r_dup.csv",
+            "--key",
+            "sku",
+            "--sort",
+            "--sort-dir",
+            "/sort/tmp",
+            "--run-bytes",
+            "1024",
+            "--json",
+        ])
+        assert rc_dup == 2u8
+    }
+}

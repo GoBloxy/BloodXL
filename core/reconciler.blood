@@ -1,0 +1,552 @@
+namespace bloodcompare_core
+
+/// One step yielded by the pure streaming [[Reconciler]].
+pub enum Step {
+    NeedLeft
+    NeedRight
+    Emit(DiffRecord)
+    Done(Summary)
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Headers
+    Merge
+    Finished
+}
+
+/// Bounded-memory streaming two-cursor keyed CSV reconciler.
+///
+/// Validates matching headers, column counts, and strictly ascending unique bytewise keys
+/// on both streams all the way to EOF. Unchanged rows allocate zero strings and emit nothing
+/// unless `Options.emit_unchanged` is set.
+pub struct Reconciler {
+    priv opts: Options
+    priv key_spec: KeySpec
+    priv phase: Phase = .Headers
+    priv left_stream: RecordStream
+    priv right_stream: RecordStream
+    priv left_row: RowBuf
+    priv right_row: RowBuf
+    priv has_left_header: bool = false
+    priv has_right_header: bool = false
+    priv has_left: bool = false
+    priv has_right: bool = false
+    priv left_eof: bool = false
+    priv right_eof: bool = false
+    priv left_prev_key: std.bytes.Bytes
+    priv right_prev_key: std.bytes.Bytes
+    priv has_left_prev: bool = false
+    priv has_right_prev: bool = false
+    priv headers: Vec<str> = []
+    priv right_headers: Vec<str> = []
+    priv key_index: u64 = 0
+    priv key_column_name: str = ""
+    priv counts: Counts = Counts {}
+    priv emitted: u64 = 0
+    priv report_truncated: bool = false
+    priv first_diff_key: Option<str> = .None
+    priv first_diff_row: Option<u64> = .None
+    priv first_diff_kind: Option<RowClass> = .None
+}
+
+/// Creates a new streaming reconciler validating `opts` upfront.
+pub fn Reconciler.new(key_spec: KeySpec, opts: Options) -> Reconciler fails { Error } {
+    validate_options(opts)?
+    Reconciler {
+        opts
+        key_spec: key_spec.clone()
+        left_stream: RecordStream.new(.Left, opts)
+        right_stream: RecordStream.new(.Right, opts)
+        left_row: RowBuf.new()
+        right_row: RowBuf.new()
+        left_prev_key: std.bytes.Bytes.with_capacity(64)
+        right_prev_key: std.bytes.Bytes.with_capacity(64)
+    }
+}
+
+pub fn Reconciler.feed_left(mut r: Reconciler, chunk: [u8]) {
+    r.left_stream.feed(chunk)
+}
+
+pub fn Reconciler.feed_right(mut r: Reconciler, chunk: [u8]) {
+    r.right_stream.feed(chunk)
+}
+
+pub fn Reconciler.finish_left(mut r: Reconciler) {
+    r.left_stream.finish()
+}
+
+pub fn Reconciler.finish_right(mut r: Reconciler) {
+    r.right_stream.finish()
+}
+
+pub fn Reconciler.counts(r: Reconciler) -> Counts {
+    r.counts
+}
+
+pub fn Reconciler.left_bytes(r: Reconciler) -> u64 {
+    r.left_stream.total_bytes_fed
+}
+
+pub fn Reconciler.right_bytes(r: Reconciler) -> u64 {
+    r.right_stream.total_bytes_fed
+}
+
+pub fn Reconciler.is_done(r: Reconciler) -> bool {
+    r.phase is .Finished
+}
+
+priv fn resolve_key_index(spec: KeySpec, header: [str], side: Side) -> (u64, str) fails { Error } {
+    match spec {
+        .Index(ix) => {
+            if ix >= header.len {
+                fail .KeyColumnNotFound { side, spec: "$ix" }
+            }
+            (ix, header[ix].clone())
+        }
+        .Name(name) => {
+            if name.is_empty() {
+                fail .InvalidKeySpec { message: "key column name cannot be empty" }
+            }
+            for i in 0..header.len {
+                if header[i] == name {
+                    return (i, header[i].clone())
+                }
+            }
+            fail .KeyColumnNotFound { side, spec: name.clone() }
+        }
+    }
+}
+
+priv fn check_header_pair(mut r: Reconciler) fails { Error } {
+    if r.headers.len() != r.right_headers.len() {
+        fail .HeaderWidthMismatch {
+            left_columns: r.headers.len()
+            right_columns: r.right_headers.len()
+        }
+    }
+    for i in 0..r.headers.len() {
+        if r.headers[i] != r.right_headers[i] {
+            fail .HeaderMismatch {
+                column: i
+                left: r.headers[i].clone()
+                right: r.right_headers[i].clone()
+            }
+        }
+    }
+    let (ix, name) = resolve_key_index(r.key_spec, r.headers.view_of(), .Left)?
+    r.key_index = ix
+    r.key_column_name = name
+    r.right_headers.clear()
+    r.phase = .Merge
+}
+
+priv fn validate_data_row(
+    row: RowBuf,
+    side: Side,
+    expected_cols: u64,
+    key_index: u64,
+    mut prev_key: std.bytes.Bytes,
+    mut has_prev: bool,
+) fails { Error } {
+    if row.len() != expected_cols {
+        fail .ColumnCountMismatch {
+            side
+            row: row.row
+            line: row.line
+            expected: expected_cols
+            actual: row.len()
+            byte_offset: row.byte_offset
+        }
+    }
+    if key_index >= row.len() {
+        fail .MissingKeyField {
+            side
+            row: row.row
+            line: row.line
+            key_column: key_index
+            columns: row.len()
+            byte_offset: row.byte_offset
+        }
+    }
+    let key = row.field(key_index)
+    if has_prev {
+        match cmp_bytes(key, prev_key.view_of()) {
+            .Equal => {
+                let k = std.text.from_utf8_lossy(key)
+                fail .DuplicateKey {
+                    side
+                    row: row.row
+                    line: row.line
+                    key: k
+                    byte_offset: row.byte_offset
+                }
+            }
+            .Less => {
+                let k = std.text.from_utf8_lossy(key)
+                let p = std.text.from_utf8_lossy(prev_key.view_of())
+                fail .OutOfOrderKey {
+                    side
+                    row: row.row
+                    line: row.line
+                    key: k
+                    previous_key: p
+                    byte_offset: row.byte_offset
+                }
+            }
+            .Greater => {}
+        }
+    }
+    prev_key.clear()
+    prev_key.push_bytes(key)
+    has_prev = true
+}
+
+priv fn record_first_diff(mut r: Reconciler, kind: RowClass, key: str, row_num: u64) {
+    if r.first_diff_key is .None {
+        r.first_diff_key = .Some(key.clone())
+        r.first_diff_row = .Some(row_num)
+        r.first_diff_kind = .Some(kind)
+    }
+}
+
+priv fn can_emit(mut r: Reconciler) -> bool {
+    match r.opts.limit {
+        .None => {
+            r.emitted += 1
+            true
+        }
+        .Some(cap) => {
+            if r.emitted < cap {
+                r.emitted += 1
+                true
+            } else {
+                r.report_truncated = true
+                false
+            }
+        }
+    }
+}
+
+priv fn build_changed_record(
+    headers: [str],
+    key_index: u64,
+    left: RowBuf,
+    right: RowBuf,
+) -> Option<DiffRecord> fails { Error } {
+    let ncols = headers.len
+    let any_diff = for i in 0..ncols {
+        if !left.field(i).eq(right.field(i)) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_diff {
+        return .None
+    }
+    let key = left.field_str(.Left, key_index)?
+    let cells: Vec<CellChange> = []
+    let risk = false
+    for i in 0..ncols {
+        let lf = left.field(i)
+        let rf = right.field(i)
+        if !lf.eq(rf) {
+            let ls = left.field_str(.Left, i)?
+            let rs = right.field_str(.Right, i)?
+            let cell_risk = is_formula_trigger(ls) || is_formula_trigger(rs)
+            if cell_risk { risk = true }
+            cells.push(CellChange {
+                column: i
+                name: headers[i].clone()
+                left: ls
+                right: rs
+                formula_risk: cell_risk
+            })
+        }
+    }
+    .Some(DiffRecord {
+        kind: .Changed
+        key
+        left_row: .Some(left.row)
+        right_row: .Some(right.row)
+        left_line: .Some(left.line)
+        right_line: .Some(right.line)
+        left_byte_offset: .Some(left.byte_offset)
+        right_byte_offset: .Some(right.byte_offset)
+        formula_risk: risk
+        cells
+    })
+}
+
+priv fn build_side_record(
+    side: Side,
+    kind: RowClass,
+    headers: [str],
+    key_index: u64,
+    row: RowBuf,
+) -> DiffRecord fails { Error } {
+    let key = row.field_str(side, key_index)?
+    let cells: Vec<CellChange> = []
+    let risk = is_formula_trigger(key)
+    for i in 0..headers.len {
+        if i == key_index { continue }
+        let val = row.field_str(side, i)?
+        let cell_risk = is_formula_trigger(val)
+        if cell_risk { risk = true }
+        match side {
+            .Left => cells.push(CellChange {
+                column: i
+                name: headers[i].clone()
+                left: val
+                right: ""
+                formula_risk: cell_risk
+            })
+            .Right => cells.push(CellChange {
+                column: i
+                name: headers[i].clone()
+                left: ""
+                right: val
+                formula_risk: cell_risk
+            })
+        }
+    }
+    match side {
+        .Left => DiffRecord {
+            kind
+            key
+            left_row: .Some(row.row)
+            left_line: .Some(row.line)
+            left_byte_offset: .Some(row.byte_offset)
+            formula_risk: risk
+            cells
+        }
+        .Right => DiffRecord {
+            kind
+            key
+            right_row: .Some(row.row)
+            right_line: .Some(row.line)
+            right_byte_offset: .Some(row.byte_offset)
+            formula_risk: risk
+            cells
+        }
+    }
+}
+
+priv fn build_summary(r: Reconciler) -> Summary {
+    Summary {
+        version: VERSION
+        key_column: r.key_column_name.clone()
+        key_index: r.key_index
+        columns: r.headers.len()
+        counts: r.counts
+        left_bytes: r.left_stream.total_bytes_fed
+        right_bytes: r.right_stream.total_bytes_fed
+        emitted_records: r.emitted
+        report_truncated: r.report_truncated
+        complete: true
+        sorted_verified: true
+        first_diff_key: r.first_diff_key.clone()
+        first_diff_row: r.first_diff_row
+        first_diff_kind: r.first_diff_kind
+    }
+}
+
+priv fn step_headers(mut r: Reconciler) -> Option<Step> fails { Error } {
+    if !r.has_left_header {
+        match r.left_stream.next_record(mut r.left_row)? {
+            .NeedMore => return .Some(.NeedLeft)
+            .Eof => fail .EmptyFile { side: .Left }
+            .Row => {
+                r.headers = r.left_row.to_strings(.Left)?
+                r.has_left_header = true
+            }
+        }
+    }
+    if !r.has_right_header {
+        match r.right_stream.next_record(mut r.right_row)? {
+            .NeedMore => return .Some(.NeedRight)
+            .Eof => fail .EmptyFile { side: .Right }
+            .Row => {
+                r.right_headers = r.right_row.to_strings(.Right)?
+                r.has_right_header = true
+            }
+        }
+    }
+    check_header_pair(mut r)?
+    .None
+}
+
+/// Advance the reconciler state machine until it needs more input bytes,
+/// emits a diff record, or finishes verifying both streams to EOF.
+pub fn Reconciler.step(mut r: Reconciler) -> Step fails { Error } {
+    loop {
+        match r.phase {
+            .Finished => return .Done(build_summary(r))
+            .Headers => {
+                if step_headers(mut r)? is .Some(st) {
+                    return st
+                }
+            }
+            .Merge => {
+                if !r.has_left && !r.left_eof {
+                    match r.left_stream.next_record(mut r.left_row)? {
+                        .NeedMore => return .NeedLeft
+                        .Eof => r.left_eof = true
+                        .Row => {
+                            validate_data_row(
+                                r.left_row,
+                                .Left,
+                                r.headers.len(),
+                                r.key_index,
+                                mut r.left_prev_key,
+                                mut r.has_left_prev,
+                            )?
+                            r.has_left = true
+                        }
+                    }
+                }
+                if !r.has_right && !r.right_eof {
+                    match r.right_stream.next_record(mut r.right_row)? {
+                        .NeedMore => return .NeedRight
+                        .Eof => r.right_eof = true
+                        .Row => {
+                            validate_data_row(
+                                r.right_row,
+                                .Right,
+                                r.headers.len(),
+                                r.key_index,
+                                mut r.right_prev_key,
+                                mut r.has_right_prev,
+                            )?
+                            r.has_right = true
+                        }
+                    }
+                }
+                if !r.has_left && !r.has_right {
+                    r.phase = .Finished
+                    return .Done(build_summary(r))
+                }
+                if r.has_left && !r.has_right {
+                    r.counts.removed += 1
+                    let need_emit = (r.first_diff_key is .None) || r.opts.limit is .None || r.emitted < (r.opts.limit ?? 0)
+                    r.has_left = false
+                    if need_emit {
+                        let rec = build_side_record(.Left, .Removed, r.headers.view_of(), r.key_index, r.left_row)?
+                        record_first_diff(mut r, .Removed, rec.key, r.left_row.row)
+                        if can_emit(mut r) { return .Emit(rec) }
+                    } else {
+                        r.report_truncated = true
+                    }
+                    continue
+                }
+                if !r.has_left && r.has_right {
+                    r.counts.added += 1
+                    let need_emit = (r.first_diff_key is .None) || r.opts.limit is .None || r.emitted < (r.opts.limit ?? 0)
+                    r.has_right = false
+                    if need_emit {
+                        let rec = build_side_record(.Right, .Added, r.headers.view_of(), r.key_index, r.right_row)?
+                        record_first_diff(mut r, .Added, rec.key, r.right_row.row)
+                        if can_emit(mut r) { return .Emit(rec) }
+                    } else {
+                        r.report_truncated = true
+                    }
+                    continue
+                }
+                let lk = r.left_row.field(r.key_index)
+                let rk = r.right_row.field(r.key_index)
+                match cmp_bytes(lk, rk) {
+                    .Less => {
+                        r.counts.removed += 1
+                        let need_emit = (r.first_diff_key is .None) || r.opts.limit is .None || r.emitted < (r.opts.limit ?? 0)
+                        r.has_left = false
+                        if need_emit {
+                            let rec = build_side_record(.Left, .Removed, r.headers.view_of(), r.key_index, r.left_row)?
+                            record_first_diff(mut r, .Removed, rec.key, r.left_row.row)
+                            if can_emit(mut r) { return .Emit(rec) }
+                        } else {
+                            r.report_truncated = true
+                        }
+                    }
+                    .Greater => {
+                        r.counts.added += 1
+                        let need_emit = (r.first_diff_key is .None) || r.opts.limit is .None || r.emitted < (r.opts.limit ?? 0)
+                        r.has_right = false
+                        if need_emit {
+                            let rec = build_side_record(.Right, .Added, r.headers.view_of(), r.key_index, r.right_row)?
+                            record_first_diff(mut r, .Added, rec.key, r.right_row.row)
+                            if can_emit(mut r) { return .Emit(rec) }
+                        } else {
+                            r.report_truncated = true
+                        }
+                    }
+                    .Equal => {
+                        r.has_left = false
+                        r.has_right = false
+                        match build_changed_record(r.headers.view_of(), r.key_index, r.left_row, r.right_row)? {
+                            .Some(rec) => {
+                                r.counts.changed += 1
+                                record_first_diff(mut r, .Changed, rec.key, r.left_row.row)
+                                if can_emit(mut r) { return .Emit(rec) }
+                            }
+                            .None => {
+                                r.counts.unchanged += 1
+                                if r.opts.emit_unchanged && can_emit(mut r) {
+                                    let key = r.left_row.field_str(.Left, r.key_index)?
+                                    return .Emit(DiffRecord {
+                                        kind: .Unchanged
+                                        key
+                                        left_row: .Some(r.left_row.row)
+                                        right_row: .Some(r.right_row.row)
+                                        left_line: .Some(r.left_row.line)
+                                        right_line: .Some(r.right_row.line)
+                                        left_byte_offset: .Some(r.left_row.byte_offset)
+                                        right_byte_offset: .Some(r.right_row.byte_offset)
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Convenience helper for reconciling complete in-memory byte slices (used by tests & small inputs).
+pub fn reconcile_slices(
+    left: [u8],
+    right: [u8],
+    key_spec: KeySpec,
+    opts: Options,
+) -> (Summary, Vec<DiffRecord>) fails { Error } {
+    let rec = Reconciler.new(key_spec, opts)?
+    let diffs: Vec<DiffRecord> = []
+    let left_sent = false
+    let right_sent = false
+    loop {
+        match rec.step()? {
+            .NeedLeft => {
+                if !left_sent {
+                    rec.feed_left(left)
+                    rec.finish_left()
+                    left_sent = true
+                } else {
+                    rec.finish_left()
+                }
+            }
+            .NeedRight => {
+                if !right_sent {
+                    rec.feed_right(right)
+                    rec.finish_right()
+                    right_sent = true
+                } else {
+                    rec.finish_right()
+                }
+            }
+            .Emit(d) => diffs.push(d)
+            .Done(s) => return (s, diffs)
+        }
+    }
+}

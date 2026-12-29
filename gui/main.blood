@@ -1,0 +1,178 @@
+namespace bloodcompare_ui
+
+priv const UI_CHUNK_BYTES: u64 = 524_288
+priv const UI_STEPS_PER_TICK: u64 = 4_096
+
+priv fn stat_len(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.len
+}
+
+priv fn export_jsonl_file(s: AppState) -> Result<str, str> needs { std.sys.Fs } {
+    let payload = build_preview_jsonl(s)
+    let fd = try {
+        std.sys.Fs.open(s.report_path, .Truncate)?
+    } catch {
+        e => return .Err("Export failed on \"${e.path}\": ${e.kind}")
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    try {
+        std.sys.Fs.write_all(fd, payload)?
+    } catch {
+        e => return .Err("Write failed on \"${e.path}\": ${e.kind}")
+    }
+    .Ok("Saved JSONL evidence to ${s.report_path}")
+}
+
+priv fn run_live_scan_slice(mut s: AppState) needs { std.sys.Fs } {
+    if !s.start_requested { return }
+    s.start_requested = false
+    let t0_ns = std.perf.now_ns()
+    let left_size = try {
+        stat_len(s.left_path)?
+    } catch {
+        e => {
+            s.fail("Cannot stat left file \"${e.path}\": ${e.kind}")
+            return
+        }
+    }
+    let right_size = try {
+        stat_len(s.right_path)?
+    } catch {
+        e => {
+            s.fail("Cannot stat right file \"${e.path}\": ${e.kind}")
+            return
+        }
+    }
+    s.left_total_bytes = left_size
+    s.right_total_bytes = right_size
+
+    let lfd = try {
+        std.sys.Fs.open(s.left_path, .Read)?
+    } catch {
+        e => {
+            s.fail("Cannot open left file \"${e.path}\": ${e.kind}")
+            return
+        }
+    }
+    defer { let _ = try std.sys.Fs.close(move lfd) }
+    let rfd = try {
+        std.sys.Fs.open(s.right_path, .Read)?
+    } catch {
+        e => {
+            s.fail("Cannot open right file \"${e.path}\": ${e.kind}")
+            return
+        }
+    }
+    defer { let _ = try std.sys.Fs.close(move rfd) }
+
+    let key_spec: bloodcompare_core.KeySpec = .Name(s.key_col.clone())
+    let rec = try {
+        bloodcompare_core.Reconciler.new(key_spec, bloodcompare_core.Options.default())?
+    } catch {
+        e => {
+            s.fail(e.message())
+            return
+        }
+    }
+    let lbuf = std.bytes.Bytes.with_capacity(UI_CHUNK_BYTES)
+    let rbuf = std.bytes.Bytes.with_capacity(UI_CHUNK_BYTES)
+    let left_eof = false
+    let right_eof = false
+    let ticks: u64 = 0
+    loop {
+        let st = try {
+            rec.step()?
+        } catch {
+            e => {
+                s.fail(e.message())
+                return
+            }
+        }
+        ticks += 1
+        if ticks % UI_STEPS_PER_TICK == 0 {
+            s.counts = rec.counts()
+            s.left_scanned_bytes = rec.left_bytes()
+            s.right_scanned_bytes = rec.right_bytes()
+            s.elapsed_ms = (std.perf.now_ns().saturating_sub(t0_ns)) / 1_000_000
+        }
+        match st {
+            .NeedLeft => {
+                if left_eof {
+                    rec.finish_left()
+                } else {
+                    lbuf.clear()
+                    let n = try {
+                        std.sys.Fs.read_some_max(lfd, mut lbuf, UI_CHUNK_BYTES)?
+                    } catch {
+                        e => {
+                            s.fail("Read error on left file: ${e.kind}")
+                            return
+                        }
+                    }
+                    if n == 0 {
+                        left_eof = true
+                        rec.finish_left()
+                    } else {
+                        rec.feed_left(lbuf.view_of())
+                    }
+                }
+            }
+            .NeedRight => {
+                if right_eof {
+                    rec.finish_right()
+                } else {
+                    rbuf.clear()
+                    let n = try {
+                        std.sys.Fs.read_some_max(rfd, mut rbuf, UI_CHUNK_BYTES)?
+                    } catch {
+                        e => {
+                            s.fail("Read error on right file: ${e.kind}")
+                            return
+                        }
+                    }
+                    if n == 0 {
+                        right_eof = true
+                        rec.finish_right()
+                    } else {
+                        rec.feed_right(rbuf.view_of())
+                    }
+                }
+            }
+            .Emit(d) => s.apply_diff(d)
+            .Done(summary) => {
+                let elapsed_ms = (std.perf.now_ns().saturating_sub(t0_ns)) / 1_000_000
+                s.finish_ok(summary, elapsed_ms)
+                return
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs } {
+    provide { ui.WindowHost } {
+        ui.app.run(
+            "BloodCompare",
+            1080.0,
+            720.0,
+            AppState.new(),
+            draw,
+            { mut s, move msg, mut cmds =>
+                let is_quit = msg is .Quit
+                update_pure(mut s, move msg)
+                if s.start_requested {
+                    run_live_scan_slice(mut s)
+                }
+                if s.export_requested {
+                    s.export_requested = false
+                    match export_jsonl_file(s) {
+                        .Ok(ok_msg) => s.export_status = .Some(ok_msg)
+                        .Err(err_msg) => s.export_status = .Some(err_msg)
+                    }
+                }
+                if is_quit {
+                    cmds.quit()
+                }
+            },
+        )
+    }
+}

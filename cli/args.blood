@@ -1,0 +1,300 @@
+namespace bloodcompare
+
+pub struct DiffArgs {
+    pub left_path: str
+    pub right_path: str
+    pub key_spec: bloodcompare_core.KeySpec
+    pub out_path: Option<str> = .None
+    pub json: bool = false
+    pub emit_unchanged: bool = false
+    pub limit: Option<u64> = .None
+    pub sort: bool = false
+    pub sort_dir: Option<str> = .None
+    pub run_bytes: u64 = bloodcompare_core.DEFAULT_SORT_RUN_BYTES
+    pub delimiter: u8 = ','
+    pub strict_quotes: bool = true
+}
+
+pub struct FixtureArgs {
+    pub rows: u64
+    pub out_dir: str
+    pub change_row: Option<u64> = .None
+    pub duplicate_at: Option<u64> = .None
+    pub out_of_order_at: Option<u64> = .None
+    pub json: bool = false
+}
+
+pub enum Command {
+    Diff(DiffArgs)
+    GenFixture(FixtureArgs)
+    Help
+    Version
+}
+
+pub struct CliError {
+    pub message: str
+}
+
+pub fn usage_text() -> str {
+    """
+bloodcompare ${bloodcompare_core.VERSION} - constant-memory keyed CSV export reconciler
+
+USAGE:
+  bloodcompare diff <left.csv> <right.csv> --key <col> [options]
+  bloodcompare gen-fixture --rows <N> --out-dir <dir> [options]
+
+DIFF OPTIONS:
+  --key <name|index>     Key column header name (or 0-based digits)
+  --key-index <N>        Explicit 0-based key column index
+  --key-name <name>      Explicit literal header name (even if digits)
+  --out <report.jsonl>   Stream JSONL evidence records to file
+  --json                 Emit structured JSON summary/error on stdout
+  --changed-only         Emit changed, added, and removed rows (default)
+  --include-unchanged    Also emit unchanged rows into JSONL output
+  --limit <N>            Cap emitted report records (still validates to EOF)
+  --sort                 Externally sort unsorted inputs via bounded k-way merge
+  --sort-dir <dir>       Temp directory for external sort runs
+  --run-bytes <N>        Max bytes per in-memory sort run (default 16777216)
+  --delimiter <char>     Field delimiter byte (default ',')
+  --permissive-quotes    Allow non-RFC-4180 bare/trailing quotes
+
+FIXTURE OPTIONS:
+  --rows <N>             Number of data rows (e.g. 10000000 for ~2 GB pair)
+  --out-dir <dir>        Output directory for left.csv and right.csv
+  --change-row <R>       1-based row for planted price change (19.99 -> 199.99)
+  --duplicate-at <R>     Plant a duplicate SKU in right.csv at 1-based row R
+  --out-of-order-at <R>  Plant an out-of-order SKU in right.csv at 1-based row R
+  --json                 Emit fixture metadata as JSON on stdout
+
+EXIT CODES:
+  0  Identical (both streams verified to EOF)
+  1  Differences found (both streams verified to EOF)
+  2  Input, ordering, duplicate, I/O, or CLI usage error
+"""
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn parse_u64_flag(flag: str, val: str) -> u64 fails { CliError } {
+    try {
+        std.num.parse_u64(val)?
+    } catch {
+        _ => fail CliError { message: "invalid integer for $flag: \"$val\"" }
+    }
+}
+
+priv fn require_value(args: [str], mut idx: u64, flag: str) -> str fails { CliError } {
+    if idx + 1 >= args.len {
+        fail CliError { message: "missing value for $flag" }
+    }
+    idx += 1
+    args[idx].clone()
+}
+
+priv fn parse_delimiter(val: str) -> u8 fails { CliError } {
+    if val == "\\t" || val == "tab" { return '\t' }
+    if val.len() != 1 {
+        fail CliError { message: "--delimiter must be a single ASCII byte or \\t" }
+    }
+    let b = val.byte(0)
+    if b == '\n' || b == '\r' || b == '"' {
+        fail CliError { message: "--delimiter cannot be CR, LF, or '\"'" }
+    }
+    b
+}
+
+priv fn parse_key_flag(val: str) -> bloodcompare_core.KeySpec fails { CliError } {
+    if val.is_empty() {
+        fail CliError { message: "--key value cannot be empty" }
+    }
+    if is_ascii_digits(val) {
+        let n = parse_u64_flag("--key", val)?
+        .Index(n)
+    } else {
+        .Name(val.clone())
+    }
+}
+
+priv fn parse_diff(args: [str]) -> Command fails { CliError } {
+    let positionals: Vec<str> = []
+    let key_spec: Option<bloodcompare_core.KeySpec> = .None
+    let out_path: Option<str> = .None
+    let json = false
+    let emit_unchanged = false
+    let limit: Option<u64> = .None
+    let sort = false
+    let sort_dir: Option<str> = .None
+    let run_bytes: u64 = bloodcompare_core.DEFAULT_SORT_RUN_BYTES
+    let delimiter: u8 = ','
+    let strict_quotes = true
+    let literal_pos = false
+
+    let i: u64 = 1
+    while i < args.len {
+        let tok = args[i]
+        if !literal_pos && tok == "--" {
+            literal_pos = true
+            i += 1
+            continue
+        }
+        if !literal_pos && tok.starts_with("-") {
+            match tok {
+                "-h" | "--help" => return .Help
+                "--key" => {
+                    let v = require_value(args, mut i, tok)?
+                    key_spec = .Some(parse_key_flag(v)?)
+                }
+                "--key-index" => {
+                    let v = require_value(args, mut i, tok)?
+                    key_spec = .Some(.Index(parse_u64_flag(tok, v)?))
+                }
+                "--key-name" => {
+                    let v = require_value(args, mut i, tok)?
+                    if v.is_empty() {
+                        fail CliError { message: "--key-name cannot be empty" }
+                    }
+                    key_spec = .Some(.Name(v))
+                }
+                "--out" => {
+                    let v = require_value(args, mut i, tok)?
+                    out_path = .Some(v)
+                }
+                "--json" => json = true
+                "--changed-only" => emit_unchanged = false
+                "--include-unchanged" => emit_unchanged = true
+                "--limit" => {
+                    let v = require_value(args, mut i, tok)?
+                    limit = .Some(parse_u64_flag(tok, v)?)
+                }
+                "--sort" => sort = true
+                "--sort-dir" => {
+                    let v = require_value(args, mut i, tok)?
+                    sort_dir = .Some(v)
+                }
+                "--run-bytes" => {
+                    let v = require_value(args, mut i, tok)?
+                    let n = parse_u64_flag(tok, v)?
+                    if n == 0 {
+                        fail CliError { message: "--run-bytes must be > 0" }
+                    }
+                    run_bytes = n
+                }
+                "--delimiter" => {
+                    let v = require_value(args, mut i, tok)?
+                    delimiter = parse_delimiter(v)?
+                }
+                "--permissive-quotes" => strict_quotes = false
+                _ => fail CliError { message: "unknown flag for diff: $tok" }
+            }
+        } else {
+            positionals.push(tok.clone())
+        }
+        i += 1
+    }
+    if positionals.len() != 2 {
+        fail CliError { message: "diff requires exactly two CSV paths: <left.csv> <right.csv>" }
+    }
+    let .Some(ks) = key_spec else {
+        fail CliError { message: "diff requires --key <col> (or --key-index <N>)" }
+    }
+    .Diff(DiffArgs {
+        left_path: positionals[0].clone()
+        right_path: positionals[1].clone()
+        key_spec: ks
+        out_path
+        json
+        emit_unchanged
+        limit
+        sort
+        sort_dir
+        run_bytes
+        delimiter
+        strict_quotes
+    })
+}
+
+priv fn parse_gen_fixture(args: [str]) -> Command fails { CliError } {
+    let rows: Option<u64> = .None
+    let out_dir: Option<str> = .None
+    let change_row: Option<u64> = .None
+    let duplicate_at: Option<u64> = .None
+    let out_of_order_at: Option<u64> = .None
+    let json = false
+
+    let i: u64 = 1
+    while i < args.len {
+        let tok = args[i]
+        match tok {
+            "-h" | "--help" => return .Help
+            "--rows" => {
+                let v = require_value(args, mut i, tok)?
+                rows = .Some(parse_u64_flag(tok, v)?)
+            }
+            "--out-dir" => {
+                let v = require_value(args, mut i, tok)?
+                out_dir = .Some(v)
+            }
+            "--change-row" => {
+                let v = require_value(args, mut i, tok)?
+                change_row = .Some(parse_u64_flag(tok, v)?)
+            }
+            "--duplicate-at" => {
+                let v = require_value(args, mut i, tok)?
+                duplicate_at = .Some(parse_u64_flag(tok, v)?)
+            }
+            "--out-of-order-at" => {
+                let v = require_value(args, mut i, tok)?
+                out_of_order_at = .Some(parse_u64_flag(tok, v)?)
+            }
+            "--json" => json = true
+            _ => fail CliError { message: "unknown flag for gen-fixture: $tok" }
+        }
+        i += 1
+    }
+    let .Some(n) = rows else {
+        fail CliError { message: "gen-fixture requires --rows <N>" }
+    }
+    if n == 0 || n > bloodcompare_core.FIXTURE_MAX_ROWS {
+        fail CliError { message: "--rows must be between 1 and ${bloodcompare_core.FIXTURE_MAX_ROWS}" }
+    }
+    let .Some(dir) = out_dir else {
+        fail CliError { message: "gen-fixture requires --out-dir <dir>" }
+    }
+    if change_row is .Some(cr) && (cr == 0 || cr > n) {
+        fail CliError { message: "--change-row must be between 1 and $n" }
+    }
+    if duplicate_at is .Some(dr) && (dr < 2 || dr > n) {
+        fail CliError { message: "--duplicate-at must be between 2 and $n" }
+    }
+    if out_of_order_at is .Some(orow) && (orow < 3 || orow > n) {
+        fail CliError { message: "--out-of-order-at must be between 3 and $n" }
+    }
+    .GenFixture(FixtureArgs {
+        rows: n
+        out_dir: dir
+        change_row
+        duplicate_at
+        out_of_order_at
+        json
+    })
+}
+
+pub fn parse_args(args: [str]) -> Command fails { CliError } {
+    if args.len == 0 {
+        return .Help
+    }
+    match args[0] {
+        "-h" | "--help" | "help" => .Help
+        "-V" | "--version" | "version" => .Version
+        "diff" => parse_diff(args)?
+        "gen-fixture" => parse_gen_fixture(args)?
+        other => fail CliError { message: "unknown command \"$other\" (expected diff or gen-fixture)" }
+    }
+}

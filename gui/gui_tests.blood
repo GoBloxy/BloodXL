@@ -1,0 +1,192 @@
+namespace bloodcompare_ui
+
+priv fn on_scene(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update_pure(mut s, move msg)
+    move cmds
+}
+
+priv fn sample_launch_state() -> AppState {
+    let s = AppState.new()
+    s.left_total_bytes = 2_000_000_000
+    s.right_total_bytes = 2_000_000_000
+    s.left_scanned_bytes = 2_000_000_000
+    s.right_scanned_bytes = 2_000_000_000
+    s.elapsed_ms = 4_210
+    s.counts = bloodcompare_core.Counts {
+        unchanged: 9_999_999
+        changed: 1
+        added: 0
+        removed: 0
+    }
+    s.phase = .Differences
+    s.complete = true
+    s.sorted_verified = true
+    s.apply_diff(bloodcompare_core.DiffRecord {
+        kind: .Changed
+        key: "08400003"
+        left_row: .Some(8_400_003)
+        right_row: .Some(8_400_003)
+        left_line: .Some(8_400_004)
+        right_line: .Some(8_400_004)
+        left_byte_offset: .Some(1_680_000_460)
+        right_byte_offset: .Some(1_680_000_460)
+        cells: [bloodcompare_core.CellChange {
+            column: 4
+            name: "price"
+            left: "19.99"
+            right: "199.99"
+        }]
+    })
+    s
+}
+
+@tag("native")
+test "warm-dark UI renders launch 10M-row state with FakeShell and OutlineText" {
+    let state = sample_launch_state()
+    let scene = ui.Scene.open<Msg>(256, 1080.0, 720.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+
+    let root = ui.key("root")
+    assert scene.rect_of(root) is .Some(_)
+    assert scene.rect_of(root.child("header").child("stopwatch")) is .Some(_)
+    assert scene.rect_of(root.child("telemetry").child("progress_bar")) is .Some(_)
+    assert scene.rect_of(root.child("telemetry").child("kpis").child("kpi_changed")) is .Some(_)
+    assert scene.rect_of(root.child("table")) is .Some(_)
+    assert scene.rect_of(root.child("inspector")) is .Some(_)
+}
+
+@tag("native")
+test "clicking Start, Cancel, Filter, and Export JSONL transitions pure state cleanly" {
+    let state = AppState.new()
+    let scene = ui.Scene.open<Msg>(256, 1080.0, 720.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+
+    let actions = ui.key("root").child("controls").child("actions")
+    scene.input_with(mut state, .Activate { id: actions.child("start") }, draw, on_scene)
+    assert state.phase is .Scanning
+    assert state.start_requested
+    assert !state.complete
+
+    scene.input_with(mut state, .Activate { id: actions.child("cancel") }, draw, on_scene)
+    assert state.phase is .Cancelled
+    assert state.cancel_requested
+    assert !state.complete
+    assert !state.sorted_verified
+
+    // Apply a changed row and an added row, then verify filter toggle updates visible count.
+    state.apply_diff(bloodcompare_core.DiffRecord {
+        kind: .Added
+        key: "00000010"
+        right_row: .Some(10)
+    })
+    state.apply_diff(bloodcompare_core.DiffRecord {
+        kind: .Changed
+        key: "08400003"
+        left_row: .Some(8_400_003)
+        right_row: .Some(8_400_003)
+        cells: [bloodcompare_core.CellChange { column: 4, name: "price", left: "19.99", right: "199.99" }]
+    })
+    assert state.visible_indices.len() == 1
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut state, .Activate { id: actions.child("filter_all") }, draw, on_scene)
+    assert state.filter is .AllDiffs
+    assert state.visible_indices.len() == 2
+
+    scene.input_with(mut state, .Activate { id: actions.child("export") }, draw, on_scene)
+    assert state.export_requested
+    let jsonl = build_preview_jsonl(state)
+    assert jsonl.contains("\"08400003\"")
+    assert jsonl.contains("\"19.99\"")
+    assert jsonl.contains("\"199.99\"")
+}
+
+@tag("native")
+test "failure state renders danger callout banner and stays uncertified" {
+    let state = AppState.new()
+    state.fail("right: duplicate key \"0003\" at row 4 (line 5, offset 42)")
+    let scene = ui.Scene.open<Msg>(256, 1080.0, 720.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+
+    assert state.phase is .Failed
+    assert !state.complete
+    assert !state.sorted_verified
+    assert scene.rect_of(ui.key("root").child("error_banner")) is .Some(_)
+}
+
+test "format helpers format stopwatch, grouped row numbers, and byte sizes" {
+    assert format_stopwatch(0) == "00:00.000"
+    assert format_stopwatch(4_210) == "00:04.210"
+    assert format_stopwatch(65_009) == "01:05.009"
+    assert format_grouped(8_400_003) == "8,400,003"
+    assert format_grouped(999) == "999"
+    assert format_grouped(10_000_000) == "10,000,000"
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(2_048) == "2 KiB"
+    assert format_bytes(2_147_483_648) == "2.0 GiB"
+}
+
+test "view model state transitions handle start, cancel, diff, filter, jump, and JSONL export" {
+    let state = sample_launch_state()
+    assert state.phase is .Differences
+    assert state.complete
+    assert state.sorted_verified
+    assert state.progress() == 1.0
+    assert state.rows_scanned() == 10_000_000
+    assert state.visible_indices.len() == 1
+    assert state.selected_visible == .Some(0)
+
+    update_pure(mut state, .StartScan)
+    assert state.phase is .Scanning
+    assert state.start_requested
+    assert !state.complete
+    assert !state.sorted_verified
+    assert state.visible_indices.len() == 0
+
+    update_pure(mut state, .CancelScan)
+    assert state.phase is .Cancelled
+    assert state.cancel_requested
+    assert !state.complete
+
+    state.apply_diff(bloodcompare_core.DiffRecord {
+        kind: .Added
+        key: "00000010"
+        right_row: .Some(10)
+    })
+    state.apply_diff(bloodcompare_core.DiffRecord {
+        kind: .Changed
+        key: "08400003"
+        left_row: .Some(8_400_003)
+        right_row: .Some(8_400_003)
+        cells: [bloodcompare_core.CellChange { column: 4, name: "price", left: "19.99", right: "199.99" }]
+    })
+    assert state.visible_indices.len() == 1
+    update_pure(mut state, .SetFilter(.AllDiffs))
+    assert state.visible_indices.len() == 2
+    update_pure(mut state, .SelectRow(1))
+    assert state.selected_visible == .Some(1)
+    update_pure(mut state, .JumpFirstDiff)
+    assert state.selected_visible == .Some(0)
+    update_pure(mut state, .ExportJsonl)
+    assert state.export_requested
+    let jsonl = build_preview_jsonl(state)
+    assert jsonl.contains("\"08400003\"")
+    assert jsonl.contains("\"19.99\"")
+    assert jsonl.contains("\"199.99\"")
+}
+
+test "view model failure state clears certification and preserves exact error message" {
+    let state = sample_launch_state()
+    assert state.complete
+    state.fail("right: duplicate key \"0003\" at row 4 (line 5, offset 42)")
+    assert state.phase is .Failed
+    assert !state.complete
+    assert !state.sorted_verified
+    assert state.error_message is .Some(msg) && msg.contains("duplicate key")
+    assert !state.start_requested
+}

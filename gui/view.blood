@@ -1,0 +1,417 @@
+namespace bloodcompare_ui
+
+priv fn c_rgb(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+priv fn phase_color(p: RunPhase) -> ui.Color {
+    match p {
+        .Idle => c_rgb(COLOR_MUTED)
+        .Scanning => c_rgb(COLOR_ACCENT)
+        .Identical => c_rgb(COLOR_OK)
+        .Differences => c_rgb(COLOR_WARN)
+        .Failed => c_rgb(COLOR_DANGER)
+        .Cancelled => c_rgb(COLOR_MUTED)
+    }
+}
+
+priv fn class_color(k: bloodcompare_core.RowClass) -> ui.Color {
+    match k {
+        .Unchanged => c_rgb(COLOR_OK)
+        .Changed => c_rgb(COLOR_WARN)
+        .Added => c_rgb(COLOR_ADDED)
+        .Removed => c_rgb(COLOR_DANGER)
+    }
+}
+
+priv fn draw_kpi_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: u64,
+    ink: ui.Color,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_rgb(COLOR_SURFACE))
+        border_w: 1.0
+        border: .Some(c_rgb(COLOR_BORDER))
+        radius: 8.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        color: .Some(c_rgb(COLOR_MUTED))
+    })
+    let val_st = v.style(ui.Style {
+        font: ui.Font.sized(20.0, ui.FACE_TABULAR_MONO)
+        color: .Some(ink)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: card_st }) { mut v =>
+        v.text("label", label, lbl_st)
+        v.text("value", format_grouped(value), val_st)
+    }
+}
+
+priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD)
+        color: .Some(c_rgb(COLOR_TEXT))
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(c_rgb(COLOR_MUTED))
+    })
+    let accent_dot = v.style(ui.Style {
+        bg: .Some(c_rgb(COLOR_ACCENT))
+        corners: .Capsule
+    })
+    let pill_color = phase_color(s.phase)
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pill_color.with_alpha(0.16))
+        border_w: 1.0
+        border: .Some(pill_color.with_alpha(0.45))
+        corners: .Capsule
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let pill_txt = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(pill_color)
+    })
+    let watch_st = v.style(ui.Style {
+        font: ui.Font.sized(18.0, ui.FACE_TABULAR_MONO)
+        color: .Some(c_rgb(COLOR_TEXT))
+    })
+    v.row("header", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+        v.rect("brand_bar", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 34.0 }, style: accent_dot })
+        v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("wordmark", "BloodCompare", title_st)
+            v.text("subtitle", "Constant-memory keyed CSV reconciler", sub_st)
+        }
+        v.row("status_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+            v.text("label", s.phase.label(), pill_txt)
+        }
+        v.text("stopwatch", format_stopwatch(s.elapsed_ms), watch_st)
+    }
+}
+
+priv fn draw_controls(s: AppState, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_rgb(COLOR_SURFACE))
+        border_w: 1.0
+        border: .Some(c_rgb(COLOR_BORDER))
+        radius: 10.0
+        pad: ui.Insets.all(14.0)
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        color: .Some(c_rgb(COLOR_MUTED))
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(c_rgb(COLOR_BG))
+        border_w: 1.0
+        border: .Some(c_rgb(COLOR_BORDER))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: ui.Font.sized(12.5, ui.FACE_MONO)
+        color: .Some(c_rgb(COLOR_TEXT))
+    })
+    let start_bg = c_rgb(COLOR_ACCENT)
+    let start_st = v.style(ui.Style {
+        bg: .Some(start_bg)
+        hover_bg: .Some(ui.Color.over_srgb(start_bg, c_rgb(COLOR_TEXT), 0.12))
+        pressed_bg: .Some(ui.Color.over_srgb(start_bg, c_rgb(COLOR_BG), 0.18))
+        radius: 6.0
+        pad: ui.Insets.xy(16.0, 8.0)
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        color: .Some(c_rgb(COLOR_BG))
+    })
+    let sec_bg = c_rgb(COLOR_SURFACE_ALT)
+    let sec_st = v.style(ui.Style {
+        bg: .Some(sec_bg)
+        hover_bg: .Some(ui.Color.over_srgb(sec_bg, c_rgb(COLOR_TEXT), 0.08))
+        border_w: 1.0
+        border: .Some(c_rgb(COLOR_BORDER))
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 8.0)
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+        color: .Some(c_rgb(COLOR_TEXT))
+    })
+    let active_tab_st = v.style(ui.Style {
+        bg: .Some(c_rgb(COLOR_ACCENT_SOFT))
+        border_w: 1.0
+        border: .Some(c_rgb(COLOR_ACCENT))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(c_rgb(COLOR_ACCENT))
+    })
+    let inactive_tab_st = v.style(ui.Style {
+        bg: .Some(c_rgb(COLOR_BG))
+        border_w: 1.0
+        border: .Some(c_rgb(COLOR_BORDER))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(c_rgb(COLOR_MUTED))
+    })
+    let fspec = ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: field_st }
+    v.col("controls", ui.Box { gap: 10.0, style: card_st }) { mut v =>
+        v.row("paths", ui.Box { gap: 10.0 }) { mut v =>
+            v.col("left_box", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("lbl", "Left CSV", lbl_st)
+                v.field("left_input", "Left CSV path", s.left_path, fspec) { move txt => .SetLeftPath(txt) }
+            }
+            v.col("right_box", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("lbl", "Right CSV", lbl_st)
+                v.field("right_input", "Right CSV path", s.right_path, fspec) { move txt => .SetRightPath(txt) }
+            }
+            v.col("key_box", ui.Box { w: .Fixed { pt: 140.0 }, gap: 4.0 }) { mut v =>
+                v.text("lbl", "Key column", lbl_st)
+                v.field("key_input", "Key column name or index", s.key_col, fspec) { move txt => .SetKeyCol(txt) }
+            }
+        }
+        v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.button_styled("start", "Start scan", start_st, .StartScan)
+            v.button_styled("cancel", "Cancel", sec_st, .CancelScan)
+            v.button_styled("export", "Export JSONL", sec_st, .ExportJsonl)
+            v.space()
+            let chg_st = if s.filter is .ChangedOnly { active_tab_st } else { inactive_tab_st }
+            let all_st = if s.filter is .AllDiffs { active_tab_st } else { inactive_tab_st }
+            v.button_styled("filter_changed", "Changed only", chg_st, .SetFilter(.ChangedOnly))
+            v.button_styled("filter_all", "All diffs", all_st, .SetFilter(.AllDiffs))
+        }
+    }
+}
+
+priv fn draw_progress_and_kpis(s: AppState, mut v: ui.View<Msg>) {
+    let frac = s.progress()
+    let pct = (frac * 100.0).to_u64()
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO)
+        color: .Some(c_rgb(COLOR_MUTED))
+    })
+    let track_st = v.style(ui.Style {
+        bg: .Some(c_rgb(COLOR_SURFACE_ALT))
+        corners: .Capsule
+        clip_children: true
+    })
+    let rest = 1.0 - frac
+    let cols: [ui.GridTrack; 2] = if frac <= 0.0 {
+        [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }]
+    } else if rest <= 0.0 {
+        [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }]
+    } else {
+        [.Fr { n: frac }, .Fr { n: rest }]
+    }
+    let fill_color = if s.phase is .Failed {
+        c_rgb(COLOR_DANGER)
+    } else if s.phase is .Identical {
+        c_rgb(COLOR_OK)
+    } else {
+        c_rgb(COLOR_ACCENT)
+    }
+    v.col("telemetry", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("progress_meta", ui.Box { align: .Center }) { mut v =>
+            let scanned = format_bytes(s.left_scanned_bytes + s.right_scanned_bytes)
+            let total = format_bytes(s.left_total_bytes + s.right_total_bytes)
+            let rows_txt = format_grouped(s.rows_scanned())
+            v.text("rows", "Rows scanned: $rows_txt   ($scanned / $total)", meta_st)
+            v.space()
+            let cert = if s.sorted_verified && s.complete { "sorted & verified to EOF · " } else { "" }
+            v.text("pct", "$cert$pct%", meta_st)
+        }
+        v.grid("progress_bar", ui.Box { w: .Fill, h: .Fixed { pt: 8.0 }, style: track_st }, cols) { mut v =>
+            let fill_st = v.style(ui.Style {
+                bg: .Some(fill_color)
+                corners: .Capsule
+                opacity: if frac > 0.0 { 1.0 } else { 0.0 }
+            })
+            v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: 8.0 }, style: fill_st }) { mut _v => {} }
+            v.spacer("rest", .Fill, .Fixed { pt: 8.0 })
+        }
+        v.row("kpis", ui.Box { gap: 10.0 }) { mut v =>
+            draw_kpi_card(mut v, "kpi_changed", "Changed", s.counts.changed, c_rgb(COLOR_WARN))
+            draw_kpi_card(mut v, "kpi_added", "Added", s.counts.added, c_rgb(COLOR_ADDED))
+            draw_kpi_card(mut v, "kpi_removed", "Removed", s.counts.removed, c_rgb(COLOR_DANGER))
+            draw_kpi_card(mut v, "kpi_unchanged", "Unchanged", s.counts.unchanged, c_rgb(COLOR_OK))
+        }
+    }
+}
+
+priv fn draw_diff_table(s: AppState, mut v: ui.View<Msg>) {
+    let table_st = v.style(ui.Style {
+        bg: .Some(c_rgb(COLOR_SURFACE))
+        border_w: 1.0
+        border: .Some(c_rgb(COLOR_BORDER))
+        radius: 10.0
+        clip_children: true
+    })
+    let head_st = v.style(ui.Style {
+        bg: .Some(c_rgb(COLOR_SURFACE_ALT))
+        border_w: 1.0
+        border: .Some(c_rgb(COLOR_BORDER))
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let h_lbl = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        color: .Some(c_rgb(COLOR_MUTED))
+    })
+    let mono_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+        color: .Some(c_rgb(COLOR_TEXT))
+    })
+    let diff_hl_st = v.style(ui.Style {
+        bg: .Some(c_rgb(COLOR_ACCENT_SOFT))
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let diff_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+        color: .Some(c_rgb(COLOR_WARN))
+    })
+    let cols: [ui.GridTrack; 5] = [
+        .Fixed { pt: 110.0 }
+        .Fixed { pt: 110.0 }
+        .Fixed { pt: 90.0 }
+        .Fixed { pt: 90.0 }
+        .Fr { n: 1.0 }
+    ]
+    v.col("table", ui.Box { h: .Fill, style: table_st }) { mut v =>
+        v.grid("table_head", ui.Box { style: head_st }, cols) { mut v =>
+            v.text("c_row", "Row", h_lbl)
+            v.text("c_key", "Key", h_lbl)
+            v.text("c_kind", "Class", h_lbl)
+            v.text("c_col", "Column", h_lbl)
+            v.text("c_diff", "Left → Right", h_lbl)
+        }
+        if s.visible_indices.len() == 0 {
+            let empty_st = v.style(ui.Style {
+                font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                color: .Some(c_rgb(COLOR_SUBTLE))
+            })
+            v.col("empty", ui.Box { h: .Fill, pad: ui.Insets.all(24.0), align: .Center, justify: .Center }) { mut v =>
+                let msg = match s.phase {
+                    .Idle => "Choose two sorted CSV exports and click Start scan."
+                    .Scanning => "Streaming both files in constant memory..."
+                    .Identical => "Zero differences — both files verified to EOF."
+                    .Differences => "No rows match the active filter."
+                    .Failed => "Scan halted before completion — see error above."
+                    .Cancelled => "Scan cancelled before EOF (not certified)."
+                }
+                v.text("msg", msg, empty_st)
+            }
+        } else {
+            let at = s.vlist.shown()
+            v.list("diff_list", ui.Box { w: .Fill, h: .Fixed { pt: TABLE_VIEW_HEIGHT_PT } }, at) { mut v =>
+                for vis_i in at.first..at.end {
+                    if vis_i >= s.visible_indices.len() { continue }
+                    let rec = s.preview.items[s.visible_indices[vis_i]]
+                    let selected = s.selected_visible == .Some(vis_i)
+                    let row_bg = if selected {
+                        c_rgb(COLOR_SURFACE_SELECTED)
+                    } else if vis_i % 2 == 0 {
+                        c_rgb(COLOR_SURFACE)
+                    } else {
+                        c_rgb(COLOR_SURFACE_ALT)
+                    }
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(row_bg)
+                        hover_bg: .Some(ui.Color.over_srgb(row_bg, c_rgb(COLOR_TEXT), 0.05))
+                        pad: ui.Insets.xy(12.0, 6.0)
+                    })
+                    let kind_st = v.style(ui.Style {
+                        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+                        color: .Some(class_color(rec.kind))
+                    })
+                    let row_num_txt = match rec.left_row {
+                        .Some(n) => format_grouped(n)
+                        .None => match rec.right_row {
+                            .Some(rn) => format_grouped(rn)
+                            .None => "-"
+                        }
+                    }
+                    let col_name = if rec.cells.len() > 0 { rec.cells[0].name } else { "-" }
+                    let cell_summary = if rec.kind is .Changed && rec.cells.len() > 0 {
+                        "${rec.cells[0].left} → ${rec.cells[0].right}"
+                    } else if rec.kind is .Added {
+                        "(added row)"
+                    } else if rec.kind is .Removed {
+                        "(removed row)"
+                    } else {
+                        ""
+                    }
+                    v.grid("r_${vis_i}", ui.Box { h: .Fixed { pt: TABLE_ROW_HEIGHT_PT }, align: .Center, style: row_st }, cols) { mut v =>
+                        v.on_click(.SelectRow(vis_i))
+                        v.text("row", row_num_txt, mono_st)
+                        v.text("key", rec.key, mono_st)
+                        v.text("kind", rec.kind.label(), kind_st)
+                        v.text("col", col_name, mono_st)
+                        if rec.kind is .Changed {
+                            v.row("diff_wrap", ui.Box { w: .Hug, h: .Hug, style: diff_hl_st }) { mut v =>
+                                v.text("diff", cell_summary, diff_txt_st)
+                            }
+                        } else {
+                            v.text("diff", cell_summary, mono_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>) {
+    let .Some(sel) = s.selected_visible else { return }
+    if sel >= s.visible_indices.len() { return }
+    let rec = s.preview.items[s.visible_indices[sel]]
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_rgb(COLOR_SURFACE))
+        border_w: 1.0
+        border: .Some(c_rgb(COLOR_BORDER))
+        radius: 8.0
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO)
+        color: .Some(c_rgb(COLOR_MUTED))
+    })
+    let l_line = match rec.left_line { .Some(n) => "$n", .None => "-" }
+    let r_line = match rec.right_line { .Some(n) => "$n", .None => "-" }
+    let l_off = match rec.left_byte_offset { .Some(n) => "$n", .None => "-" }
+    let r_off = match rec.right_byte_offset { .Some(n) => "$n", .None => "-" }
+    v.row("inspector", ui.Box { align: .Center, gap: 12.0, style: bar_st }) { mut v =>
+        v.text("pos", "key=${rec.key}   left line=$l_line off=$l_off   right line=$r_line off=$r_off", lbl_st)
+        v.space()
+        if rec.formula_risk {
+            ui.kit.badge(mut v, "formula_warn", "Formula trigger", .Warn, .Dark)
+        }
+        if s.preview.capped {
+            ui.kit.badge(mut v, "capped", "Preview capped (use JSONL)", .Neutral, .Dark)
+        }
+    }
+}
+
+/// Top-level pure view function shared by desktop `ui.app.run` and VM headless tests.
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(c_rgb(COLOR_BG))
+        pad: ui.Insets.all(18.0)
+    })
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root_st }) { mut v =>
+        draw_header(s, mut v)
+        draw_controls(s, mut v)
+        draw_progress_and_kpis(s, mut v)
+        if s.error_message is .Some(msg) {
+            ui.kit.callout(mut v, "error_banner", .Danger, "Verification failed", msg, .Dark)
+        }
+        if s.export_status is .Some(msg) {
+            let note_st = v.style(ui.Style {
+                font: ui.Font.sized(11.5, ui.FACE_MONO)
+                color: .Some(c_rgb(COLOR_OK))
+            })
+            v.text("export_status", msg, note_st)
+        }
+        draw_diff_table(s, mut v)
+        draw_inspector(s, mut v)
+    }
+}

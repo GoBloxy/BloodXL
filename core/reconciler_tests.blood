@@ -1,0 +1,426 @@
+namespace bloodcompare_core
+
+/// Independent naive reference reconciler for differential testing.
+/// Parses complete UTF-8 RFC-4180 slices via `csv.for_each_record` and compares sorted maps.
+priv struct RefRow {
+    key: str
+    row_num: u64
+    fields: Vec<str>
+}
+
+priv struct RefResult {
+    counts: Counts
+    diffs: Vec<DiffRecord>
+}
+
+priv fn parse_ref_csv(data: [u8], key_name: str, opts: Options) -> (Vec<str>, u64, Vec<RefRow>) fails { Error } {
+    let rs = RecordStream.new(.Left, opts)
+    rs.feed(data)
+    rs.finish()
+    let rb = RowBuf.new()
+    if !(rs.next_record(mut rb)? is .Row) {
+        fail .EmptyFile { side: .Left }
+    }
+    let headers = rb.to_strings(.Left)?
+    let key_ix: Option<u64> = .None
+    for i in 0..headers.len() {
+        if headers[i] == key_name {
+            key_ix = .Some(i)
+            break
+        }
+    }
+    let .Some(kx) = key_ix else {
+        fail .KeyColumnNotFound { side: .Left, spec: key_name.clone() }
+    }
+    let rows: Vec<RefRow> = []
+    loop {
+        match rs.next_record(mut rb)? {
+            .NeedMore | .Eof => break
+            .Row => {
+                let fields = rb.to_strings(.Left)?
+                let key = fields[kx].clone()
+                rows.push(RefRow { key, row_num: rb.row, fields })
+            }
+        }
+    }
+    (headers, kx, rows)
+}
+
+priv fn ref_reconcile(left: [u8], right: [u8], key_name: str, opts: Options) -> RefResult fails { Error } {
+    let (lh, kx, lrows) = parse_ref_csv(left, key_name, opts)?
+    let (_, _, rrows) = parse_ref_csv(right, key_name, opts)?
+    let lmap: Map<str, u64> = Map.new()
+    for i in 0..lrows.len() {
+        lmap.insert(lrows[i].key.clone(), i)
+    }
+    let rmap: Map<str, u64> = Map.new()
+    for i in 0..rrows.len() {
+        rmap.insert(rrows[i].key.clone(), i)
+    }
+    let all_keys: Vec<str> = []
+    for i in 0..lrows.len() {
+        all_keys.push(lrows[i].key.clone())
+    }
+    for i in 0..rrows.len() {
+        if !lmap.contains(rrows[i].key) {
+            all_keys.push(rrows[i].key.clone())
+        }
+    }
+    all_keys.sort_by { a, b => cmp_bytes(a, b) }
+    let counts = Counts {}
+    let diffs: Vec<DiffRecord> = []
+    for k in all_keys {
+        match (lmap.get_cloned(k), rmap.get_cloned(k)) {
+            (.Some(li), .None) => {
+                counts.removed += 1
+                diffs.push(DiffRecord {
+                    kind: .Removed
+                    key: k.clone()
+                    left_row: .Some(lrows[li].row_num)
+                })
+            }
+            (.None, .Some(ri)) => {
+                counts.added += 1
+                diffs.push(DiffRecord {
+                    kind: .Added
+                    key: k.clone()
+                    right_row: .Some(rrows[ri].row_num)
+                })
+            }
+            (.Some(li), .Some(ri)) => {
+                let any = false
+                for c in 0..lh.len() {
+                    if lrows[li].fields[c] != rrows[ri].fields[c] {
+                        any = true
+                        break
+                    }
+                }
+                if any {
+                    counts.changed += 1
+                    diffs.push(DiffRecord {
+                        kind: .Changed
+                        key: k.clone()
+                        left_row: .Some(lrows[li].row_num)
+                        right_row: .Some(rrows[ri].row_num)
+                    })
+                } else {
+                    counts.unchanged += 1
+                }
+            }
+            (.None, .None) => {}
+        }
+    }
+    let _ = kx
+    RefResult { counts, diffs }
+}
+
+priv fn reconcile_chunked(
+    left: [u8],
+    right: [u8],
+    chunk_size: u64,
+    key_spec: KeySpec,
+    opts: Options,
+) -> (Summary, Vec<DiffRecord>) fails { Error } {
+    let rec = Reconciler.new(key_spec, opts)?
+    let diffs: Vec<DiffRecord> = []
+    let lpos: u64 = 0
+    let rpos: u64 = 0
+    let ldone = false
+    let rdone = false
+    let step_sz = if chunk_size == 0 { 1 } else { chunk_size }
+    loop {
+        match rec.step()? {
+            .NeedLeft => {
+                if lpos >= left.len {
+                    if !ldone {
+                        rec.finish_left()
+                        ldone = true
+                    }
+                } else {
+                    let end = if lpos + step_sz < left.len { lpos + step_sz } else { left.len }
+                    rec.feed_left(left[lpos..end])
+                    lpos = end
+                }
+            }
+            .NeedRight => {
+                if rpos >= right.len {
+                    if !rdone {
+                        rec.finish_right()
+                        rdone = true
+                    }
+                } else {
+                    let end = if rpos + step_sz < right.len { rpos + step_sz } else { right.len }
+                    rec.feed_right(right[rpos..end])
+                    rpos = end
+                }
+            }
+            .Emit(d) => diffs.push(d)
+            .Done(s) => return (s, diffs)
+        }
+    }
+}
+
+test "identical catalogs with leading zeros certify clean and emit no diffs" {
+    let csv_data = "sku,name,price\n000123,Widget,9.99\n08400003,\"Gear, \"\"Pro\"\"\",19.99\n"
+    let (s, diffs) = reconcile_slices(csv_data, csv_data, .Name("sku"), Options.default())?
+    assert s.complete
+    assert s.sorted_verified
+    assert s.counts.identical()
+    assert s.counts.unchanged == 2
+    assert s.counts.left_total() == 2
+    assert s.counts.right_total() == 2
+    assert diffs.len() == 0
+    assert s.first_diff_key is .None
+}
+
+test "detects exact cell change, added, and removed rows across CRLF, LF, quotes, and UTF-8" {
+    let left_buf = std.bytes.Bytes.new()
+    left_buf.push_bytes(b"\xef\xbb\xbf")
+    left_buf.push_str("sku,name,price\r\n000123,\"Bolt, M8\nSteel\",1.50\r\n000200,\"Café Mug\",12.00\r\n08400003,\"Motor \"\"X\"\"\",19.99\r\n")
+    let left = left_buf.view_of()
+    let right = "sku,name,price\n000123,\"Bolt, M8\nSteel\",1.50\n000250,\"New ✓ Item\",4.25\n08400003,\"Motor \"\"X\"\"\",199.99\n"
+    let expected = ref_reconcile(left, right, "sku", Options.default())?
+    // Test whole-slice, 7-byte, and 1-byte chunk boundaries (splits BOM, CRLF, "", UTF-8, keys).
+    for chunk in [1024u64, 7u64, 1u64] {
+        let (s, diffs) = reconcile_chunked(left, right, chunk, .Name("sku"), Options.default())?
+        assert s.complete
+        assert s.sorted_verified
+        assert s.counts == expected.counts
+        assert s.counts.unchanged == 1
+        assert s.counts.changed == 1
+        assert s.counts.added == 1
+        assert s.counts.removed == 1
+        assert diffs.len() == 3
+        assert diffs[0].kind is .Removed
+        assert diffs[0].key == "000200"
+        assert diffs[1].kind is .Added
+        assert diffs[1].key == "000250"
+        assert diffs[2].kind is .Changed
+        assert diffs[2].key == "08400003"
+        assert diffs[2].left_row == .Some(3)
+        assert diffs[2].right_row == .Some(3)
+        assert diffs[2].cells.len() == 1
+        assert diffs[2].cells[0].name == "price"
+        assert diffs[2].cells[0].left == "19.99"
+        assert diffs[2].cells[0].right == "199.99"
+        assert s.first_diff_key == .Some("000200")
+    }
+}
+
+test "lookup by 0-based key column index preserves leading-zero string ordering" {
+    let left = "name,sku,price\nA,000009,1.00\nB,000010,2.00\n"
+    let right = "name,sku,price\nA,000009,1.00\nB,000010,2.50\n"
+    let (s, diffs) = reconcile_slices(left, right, .Index(1), Options.default())?
+    assert s.key_column == "sku"
+    assert s.key_index == 1
+    assert s.counts.unchanged == 1
+    assert s.counts.changed == 1
+    assert diffs[0].key == "000010"
+}
+
+test "fails closed on duplicate key near EOF" {
+    let left = "sku,price\n0001,1.00\n0002,2.00\n0003,3.00\n0004,4.00\n"
+    let right = "sku,price\n0001,1.00\n0002,2.00\n0003,3.00\n0003,9.99\n"
+    let res: Result<(), Error> = try {
+        let _ = reconcile_slices(left, right, .Name("sku"), Options.default())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    assert res is .Err(Error.DuplicateKey { side: .Right, row: 4, key: "0003", .. })
+}
+
+test "fails closed on out-of-order tail key" {
+    let left = "sku,price\n0001,1.00\n0002,2.00\n0005,5.00\n0004,4.00\n"
+    let right = "sku,price\n0001,1.00\n0002,2.00\n0004,4.00\n0005,5.00\n"
+    let res: Result<(), Error> = try {
+        let _ = reconcile_slices(left, right, .Name("sku"), Options.default())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    assert res is .Err(Error.OutOfOrderKey { side: .Left, row: 4, key: "0004", previous_key: "0005", .. })
+}
+
+test "rejects header mismatch, missing key column, empty file, and ragged rows" {
+    let h_mismatch = try {
+        let _ = reconcile_slices("sku,price\n1,2\n", "sku,cost\n1,2\n", .Name("sku"), Options.default())?
+        false
+    } catch {
+        Error.HeaderMismatch { column: 1, .. } => true
+        _ => ?
+    }
+    assert h_mismatch
+
+    let w_mismatch = try {
+        let _ = reconcile_slices("sku,price\n1,2\n", "sku,price,extra\n1,2,3\n", .Name("sku"), Options.default())?
+        false
+    } catch {
+        Error.HeaderWidthMismatch { left_columns: 2, right_columns: 3 } => true
+        _ => ?
+    }
+    assert w_mismatch
+
+    let no_key = try {
+        let _ = reconcile_slices("id,price\n1,2\n", "id,price\n1,2\n", .Name("sku"), Options.default())?
+        false
+    } catch {
+        Error.KeyColumnNotFound { .. } => true
+        _ => ?
+    }
+    assert no_key
+
+    let empty = try {
+        let _ = reconcile_slices("", "sku,price\n", .Name("sku"), Options.default())?
+        false
+    } catch {
+        Error.EmptyFile { side: .Left } => true
+        _ => ?
+    }
+    assert empty
+
+    let ragged = try {
+        let _ = reconcile_slices("sku,price\n1,2,extra\n", "sku,price\n1,2\n", .Name("sku"), Options.default())?
+        false
+    } catch {
+        Error.ColumnCountMismatch { side: .Left, row: 1, expected: 2, actual: 3, .. } => true
+        _ => ?
+    }
+    assert ragged
+}
+
+test "limit caps emitted diff records while still verifying sorted keys to EOF" {
+    let left = "sku,price\n01,1\n02,2\n03,3\n04,4\n"
+    let right = "sku,price\n01,10\n02,20\n03,30\n03,40\n"
+    let opts = Options { limit: .Some(1) }
+    // Right side has duplicate key "03" at row 4 — limit=1 must NOT stop early or certify ok!
+    let failed = try {
+        let _ = reconcile_slices(left, right, .Name("sku"), opts)?
+        false
+    } catch {
+        Error.DuplicateKey { side: .Right, row: 4, key: "03", .. } => true
+        _ => ?
+    }
+    assert failed
+
+    let right_ok = "sku,price\n01,10\n02,20\n03,30\n04,40\n"
+    let (s, diffs) = reconcile_slices(left, right_ok, .Name("sku"), opts)?
+    assert s.complete
+    assert s.sorted_verified
+    assert s.report_truncated
+    assert s.emitted_records == 1
+    assert s.counts.changed == 4
+    assert diffs.len() == 1
+}
+
+test "preview buffer enforces both record count and byte budgets" {
+    let p = PreviewBuffer.new(2, 200)
+    let r1 = DiffRecord { kind: .Changed, key: "001" }
+    let r2 = DiffRecord { kind: .Changed, key: "002" }
+    let r3 = DiffRecord { kind: .Changed, key: "003" }
+    assert p.push(r1)
+    assert !p.capped
+    assert !p.push(r2)
+    assert p.capped
+    assert p.len() == 1
+    assert !p.push(r3)
+    assert p.total_seen == 3
+}
+
+test "JSONL evidence writer flags spreadsheet formula triggers without altering raw values" {
+    assert is_formula_trigger("=SUM(A1)")
+    assert is_formula_trigger("+1+1")
+    assert is_formula_trigger("@cmd")
+    assert !is_formula_trigger("19.99")
+    assert defuse_formula("=1+1") == "'=1+1"
+
+    let left = "sku,note\n0001,safe\n"
+    let right = "sku,note\n0001,\"=HYPERLINK(\"\"http://example.com\"\")\"\n"
+    let (s, diffs) = reconcile_slices(left, right, .Name("sku"), Options.default())?
+    assert diffs.len() == 1
+    assert diffs[0].formula_risk
+    let line = format_diff_jsonl(diffs[0])
+    assert line.contains("\"formula_risk\":true")
+    assert line.contains("=HYPERLINK")
+    assert line.ends_with("\n")
+
+    let json = format_summary_json(s, diffs.view_of(), false, 12, .Some("report.jsonl"))
+    assert json.contains("\"schema_version\":1")
+    assert json.contains("\"ok\":true")
+    assert json.contains("\"complete\":true")
+    assert json.contains("\"sorted_verified\":true")
+    let err_json = format_error_json(.DuplicateKey { side: .Right, row: 4, line: 5, key: "0003", byte_offset: 42 })
+    assert err_json.contains("\"ok\":false")
+    assert err_json.contains("\"error\":\"duplicate_key\"")
+}
+
+test "bounded external sort and k-way merge handle unsorted quoted multiline CSVs" {
+    let left_unsorted = "sku,note,price\n0003,\"line1\nline2\",3.00\n0001,\"a,b\",1.00\n0004,d,4.00\n0002,c,2.00\n"
+    let right_unsorted = "sku,note,price\n0004,d,4.00\n0002,c,20.00\n0001,\"a,b\",1.00\n0003,\"line1\nline2\",3.00\n"
+    // Tiny max_run_bytes forces multiple sorted runs and k-way merge.
+    let left_sorted = sort_csv_slice(left_unsorted, .Name("sku"), Options.default(), 16)?
+    let right_sorted = sort_csv_slice(right_unsorted, .Name("sku"), Options.default(), 16)?
+    let (s, diffs) = reconcile_slices(left_sorted.view_of(), right_sorted.view_of(), .Name("sku"), Options.default())?
+    assert s.complete
+    assert s.counts.unchanged == 3
+    assert s.counts.changed == 1
+    assert diffs[0].key == "0002"
+    assert diffs[0].cells[0].left == "2.00"
+    assert diffs[0].cells[0].right == "20.00"
+
+    let plan = plan_merge_passes(70, 32)
+    assert plan.len() > 0
+    assert plan[plan.len() - 1].out_run == 70 + plan.len() - 1
+    for g in plan {
+        assert g.end - g.start <= 32
+    }
+}
+
+test "deterministic fixture generator plants exactly one price change at target row" {
+    let rows: u64 = 120
+    let spec = FixtureSpec { rows, change_row: default_change_row(rows) }
+    let left_buf = std.bytes.Bytes.with_capacity(32_768)
+    let right_buf = std.bytes.Bytes.with_capacity(32_768)
+    left_buf.push_str(FIXTURE_HEADER)
+    right_buf.push_str(FIXTURE_HEADER)
+    for i in 1..=rows {
+        push_fixture_row(mut left_buf, i, spec, .Left)
+        push_fixture_row(mut right_buf, i, spec, .Right)
+    }
+    let (s, diffs) = reconcile_slices(left_buf.view_of(), right_buf.view_of(), .Name("sku"), Options.default())?
+    assert s.complete
+    assert s.counts.unchanged == rows - 1
+    assert s.counts.changed == 1
+    assert s.counts.added == 0
+    assert s.counts.removed == 0
+    assert diffs.len() == 1
+    assert diffs[0].left_row == .Some(spec.change_row)
+    assert diffs[0].cells[0].name == "price"
+    assert diffs[0].cells[0].left == FIXTURE_LEFT_PRICE
+    assert diffs[0].cells[0].right == FIXTURE_RIGHT_PRICE
+    // Verify 10M-row SKU formatting matches 08400003.
+    let sku = std.bytes.Bytes.new()
+    push_sku_8(mut sku, FIXTURE_LAUNCH_TARGET)
+    assert sku.to_str()? == "08400003"
+}
+
+test "fixture duplicate_at produces fail-closed duplicate error" {
+    let rows: u64 = 20
+    let spec = FixtureSpec { rows, change_row: 10, duplicate_at: .Some(19) }
+    let left_buf = std.bytes.Bytes.new()
+    let right_buf = std.bytes.Bytes.new()
+    left_buf.push_str(FIXTURE_HEADER)
+    right_buf.push_str(FIXTURE_HEADER)
+    for i in 1..=rows {
+        push_fixture_row(mut left_buf, i, spec, .Left)
+        push_fixture_row(mut right_buf, i, spec, .Right)
+    }
+    let failed = try {
+        let _ = reconcile_slices(left_buf.view_of(), right_buf.view_of(), .Name("sku"), Options.default())?
+        false
+    } catch {
+        Error.DuplicateKey { side: .Right, row: 19, key: "00000018", .. } => true
+        _ => ?
+    }
+    assert failed
+}

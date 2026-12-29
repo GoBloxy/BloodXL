@@ -1,0 +1,428 @@
+namespace bloodcompare_core
+
+// ---------------------------------------------------------------------------
+// Independent pkg/verify finite-state model 1:
+// Exhaust all pairs of sorted subsets over 4 keys with 2 possible values each
+// (3^4 = 81 subsets per side; 81 * 81 = 6,561 complete subset pairs).
+// Each key slot encodes: 0 = absent, 1 = "19.99", 2 = "199.99".
+// ---------------------------------------------------------------------------
+
+priv const PROOF_KEYS: u64 = 4
+priv const KEY_LABELS: [str; 4] = ["01", "02", "03", "04"]
+priv const VAL_LABELS: [str; 2] = ["19.99", "199.99"]
+
+/// State of our subset-pair builder. `left` and `right` pack 2 bits per key (0..2).
+@derive(Copy, Eq, Ord, Hash)
+priv struct SubsetState {
+    decided: u8 = 0
+    left_bits: u8 = 0
+    right_bits: u8 = 0
+}
+
+priv fn get_slot(bits: u8, k: u64) -> u8 {
+    (bits >> (k * 2).to_u8()) & 3u8
+}
+
+priv fn set_slot(bits: u8, k: u64, v: u8) -> u8 {
+    let sh = (k * 2).to_u8()
+    (bits & ~(3u8 << sh)) | ((v & 3u8) << sh)
+}
+
+@derive(Copy, Eq)
+priv struct SubsetAct {
+    left_val: u8
+    right_val: u8
+}
+
+/// Independent reference classifier for one key across `(left_val, right_val)`.
+priv fn independent_key_class(lv: u8, rv: u8) -> Option<RowClass> {
+    if lv == 0 && rv == 0 {
+        .None
+    } else if lv != 0 && rv == 0 {
+        .Some(.Removed)
+    } else if lv == 0 && rv != 0 {
+        .Some(.Added)
+    } else if lv == rv {
+        .Some(.Unchanged)
+    } else {
+        .Some(.Changed)
+    }
+}
+
+/// Independent two-cursor merge over packed 4-key subsets (never shares code with `Reconciler`).
+priv fn model_merge_counts(s: SubsetState, buggy_hide_change: bool) -> (Counts, u64, u64, [u8; 4]) {
+    let counts = Counts {}
+    let left_count: u64 = 0
+    let right_count: u64 = 0
+    let membership: [u8; 4] = [0u8; 4]
+    for k in 0..PROOF_KEYS {
+        let lv = get_slot(s.left_bits, k)
+        let rv = get_slot(s.right_bits, k)
+        if lv != 0 { left_count += 1 }
+        if rv != 0 { right_count += 1 }
+        if lv != 0 && rv == 0 {
+            counts.removed += 1
+            membership[k] += 1
+        } else if lv == 0 && rv != 0 {
+            counts.added += 1
+            membership[k] += 1
+        } else if lv != 0 && rv != 0 {
+            if lv == rv || buggy_hide_change {
+                counts.unchanged += 1
+            } else {
+                counts.changed += 1
+            }
+            membership[k] += 1
+        }
+    }
+    (counts, left_count, right_count, membership)
+}
+
+@derive(Copy)
+priv struct SubsetPairModel {
+    buggy_hide_change: bool = false
+}
+
+impl verify.Model<SubsetState, SubsetAct> for SubsetPairModel {
+    fn init(_m: SubsetPairModel, mut out: Vec<SubsetState>) {
+        out.clear()
+        out.push(SubsetState {})
+    }
+
+    fn actions(_m: SubsetPairModel, s: SubsetState, mut out: Vec<SubsetAct>) {
+        out.clear()
+        if s.decided.to_u64() >= PROOF_KEYS { return }
+        for lv in 0..3u8 {
+            for rv in 0..3u8 {
+                out.push(SubsetAct { left_val: lv, right_val: rv })
+            }
+        }
+    }
+
+    fn step(_m: SubsetPairModel, s: SubsetState, a: SubsetAct) -> Option<SubsetState> {
+        if s.decided.to_u64() >= PROOF_KEYS { return .None }
+        let k = s.decided.to_u64()
+        .Some(SubsetState {
+            decided: s.decided + 1u8
+            left_bits: set_slot(s.left_bits, k, a.left_val)
+            right_bits: set_slot(s.right_bits, k, a.right_val)
+        })
+    }
+
+    fn check(m: SubsetPairModel, s: SubsetState, mut broken: Vec<verify.FailureId>) {
+        broken.clear()
+        if s.decided.to_u64() < PROOF_KEYS { return }
+        let (counts, left_count, right_count, membership) = model_merge_counts(s, m.buggy_hide_change)
+        // 1. Partition completeness & disjointness: every present key in exactly one class.
+        for k in 0..PROOF_KEYS {
+            let lv = get_slot(s.left_bits, k)
+            let rv = get_slot(s.right_bits, k)
+            let expected_present: u8 = if lv != 0 || rv != 0 { 1u8 } else { 0u8 }
+            if membership[k] != expected_present {
+                broken.push(verify.FailureId.invariant("partition", .Custom("key_partition")))
+            }
+        }
+        // 2. Conservation laws.
+        if counts.left_total() != left_count {
+            broken.push(verify.FailureId.invariant("conservation", .Custom("left_total")))
+        }
+        if counts.right_total() != right_count {
+            broken.push(verify.FailureId.invariant("conservation", .Custom("right_total")))
+        }
+        // 3. Exact semantic match against independent per-key classifier.
+        let exp = Counts {}
+        for k in 0..PROOF_KEYS {
+            let lv = get_slot(s.left_bits, k)
+            let rv = get_slot(s.right_bits, k)
+            match independent_key_class(lv, rv) {
+                .Some(.Unchanged) => exp.unchanged += 1
+                .Some(.Changed) => exp.changed += 1
+                .Some(.Added) => exp.added += 1
+                .Some(.Removed) => exp.removed += 1
+                .None => {}
+            }
+        }
+        if counts != exp {
+            broken.push(verify.FailureId.invariant("classification", .Custom("exact_class")))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Independent pkg/verify finite-state model 2:
+// Exhaust all key sequences of length 0..=4 over {0, 1, 2} (121 states) and prove
+// that any duplicate or out-of-order key ALWAYS fails closed.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct OrderState {
+    len: u8 = 0
+    seq: u8 = 0
+    has_bad: bool = false
+    bad_at: u8 = 0
+    bad_is_dup: bool = false
+}
+
+priv fn order_key_at(seq: u8, i: u64) -> u8 {
+    (seq >> (i * 2).to_u8()) & 3u8
+}
+
+priv fn order_set_at(seq: u8, i: u64, k: u8) -> u8 {
+    let sh = (i * 2).to_u8()
+    (seq & ~(3u8 << sh)) | ((k & 3u8) << sh)
+}
+
+@derive(Copy, Eq)
+priv struct OrderAct { key: u8 }
+
+@derive(Copy)
+priv struct OrderSoundnessModel {
+    buggy_skip_dup: bool = false
+}
+
+priv fn check_sequence_sorted(s: OrderState, skip_dup: bool) -> Result<(), (u8, bool)> {
+    let prev: Option<u8> = .None
+    for i in 0..s.len.to_u64() {
+        let k = order_key_at(s.seq, i)
+        if prev is .Some(p) {
+            if k == p && !skip_dup {
+                return .Err(((i + 1).to_u8(), true))
+            }
+            if k < p {
+                return .Err(((i + 1).to_u8(), false))
+            }
+        }
+        prev = .Some(k)
+    }
+    .Ok(())
+}
+
+impl verify.Model<OrderState, OrderAct> for OrderSoundnessModel {
+    fn init(_m: OrderSoundnessModel, mut out: Vec<OrderState>) {
+        out.clear()
+        out.push(OrderState {})
+    }
+
+    fn actions(_m: OrderSoundnessModel, s: OrderState, mut out: Vec<OrderAct>) {
+        out.clear()
+        if s.len >= 4u8 { return }
+        for k in 0..3u8 {
+            out.push(OrderAct { key: k })
+        }
+    }
+
+    fn step(_m: OrderSoundnessModel, s: OrderState, a: OrderAct) -> Option<OrderState> {
+        if s.len >= 4u8 { return .None }
+        let idx = s.len.to_u64()
+        let next_bad = s.has_bad
+        let next_at = s.bad_at
+        let next_dup = s.bad_is_dup
+        if !next_bad && idx > 0 {
+            let prev = order_key_at(s.seq, idx - 1)
+            if a.key == prev {
+                next_bad = true
+                next_at = s.len + 1u8
+                next_dup = true
+            } else if a.key < prev {
+                next_bad = true
+                next_at = s.len + 1u8
+                next_dup = false
+            }
+        }
+        .Some(OrderState {
+            len: s.len + 1u8
+            seq: order_set_at(s.seq, idx, a.key)
+            has_bad: next_bad
+            bad_at: next_at
+            bad_is_dup: next_dup
+        })
+    }
+
+    fn check(m: OrderSoundnessModel, s: OrderState, mut broken: Vec<verify.FailureId>) {
+        broken.clear()
+        match check_sequence_sorted(s, m.buggy_skip_dup) {
+            .Ok(()) => {
+                if s.has_bad {
+                    broken.push(verify.FailureId.invariant("soundness", .Custom("certified_bad_input")))
+                }
+            }
+            .Err((at, is_dup)) => {
+                if !s.has_bad || at != s.bad_at || is_dup != s.bad_is_dup {
+                    broken.push(verify.FailureId.invariant("soundness", .Custom("wrong_error_site")))
+                }
+            }
+        }
+    }
+}
+
+priv fn build_subset_csv(bits: u8, keys: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    out.push_str("sku,price\n")
+    for k in 0..keys {
+        let v = get_slot(bits, k)
+        if v != 0 {
+            out.push_str(KEY_LABELS[k])
+            out.push_byte(',')
+            out.push_str(VAL_LABELS[(v - 1).to_u64()])
+            out.push_byte('\n')
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn build_order_csv(s: OrderState) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    out.push_str("sku,price\n")
+    for i in 0..s.len.to_u64() {
+        let k = order_key_at(s.seq, i)
+        out.push_str(KEY_LABELS[k.to_u64()])
+        out.push_str(",19.99\n")
+    }
+    out.into_str_lossy()
+}
+
+test "pkg/verify exhaustively proves partition completeness and conservation over all 6561 subset pairs" {
+    let sp = verify.spec<SubsetPairModel, SubsetState, SubsetAct>(SubsetPairModel {})
+    let explored = sp.try_explore(verify.ExploreOptions { name: "subset_pair_reconcile" })
+    explored.verdict.assert_proved()
+    // 1 + 9 + 81 + 729 + 6561 = 7381 states total.
+    assert explored.space.states_len() == 7_381
+
+    // Fail-first mutation gate: hiding a changed value must be caught.
+    let mutant = verify.spec<SubsetPairModel, SubsetState, SubsetAct>(SubsetPairModel { buggy_hide_change: true })
+        .try_explore(verify.ExploreOptions { name: "subset_pair_mutant" }).verdict
+    verify.breaks("hide_change", mutant, verify.BreakOptions {
+        op: .Some("classification")
+        kind: .Some(.Custom("exact_class"))
+    }).assert_caught()
+}
+
+test "pkg/verify exhaustively proves bad-order and duplicate sequences always fail closed" {
+    let sp = verify.spec<OrderSoundnessModel, OrderState, OrderAct>(OrderSoundnessModel {})
+    let explored = sp.try_explore(verify.ExploreOptions { name: "order_soundness" })
+    explored.verdict.assert_proved()
+    // 1 + 3 + 9 + 27 + 81 = 121 states total.
+    assert explored.space.states_len() == 121
+
+    // Fail-first mutation gate: skipping duplicate checks must be caught.
+    let mutant = verify.spec<OrderSoundnessModel, OrderState, OrderAct>(OrderSoundnessModel { buggy_skip_dup: true })
+        .try_explore(verify.ExploreOptions { name: "order_soundness_mutant" }).verdict
+    verify.breaks("skip_duplicate", mutant, verify.BreakOptions {
+        op: .Some("soundness")
+        kind: .Some(.Custom("certified_bad_input"))
+    }).assert_caught()
+}
+
+test "real Reconciler conforms exhaustively across all 729 3-key subset pairs" {
+    let max_sub: u64 = 27
+    let total_checked: u64 = 0
+    for l0 in 0..3u8 {
+        for l1 in 0..3u8 {
+            for l2 in 0..3u8 {
+                let lb = set_slot(set_slot(set_slot(0u8, 0, l0), 1, l1), 2, l2)
+                let left_csv = build_subset_csv(lb, 3)
+                for r0 in 0..3u8 {
+                    for r1 in 0..3u8 {
+                        for r2 in 0..3u8 {
+                            let rb = set_slot(set_slot(set_slot(0u8, 0, r0), 1, r1), 2, r2)
+                            let right_csv = build_subset_csv(rb, 3)
+                            let (s, diffs) = reconcile_slices(left_csv, right_csv, .Name("sku"), Options.default())?
+                            let (exp, lc, rc, _) = model_merge_counts(SubsetState { decided: 3u8, left_bits: lb, right_bits: rb }, false)
+                            assert s.complete && s.sorted_verified
+                            assert s.counts == exp
+                            assert s.counts.left_total() == lc
+                            assert s.counts.right_total() == rc
+                            assert diffs.len() == exp.diff_total()
+                            total_checked += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert total_checked == max_sub * max_sub
+}
+
+test "real Reconciler fails closed on every invalid 1-to-4-key ordering over alphabet 0..3" {
+    let clean = "sku,price\n"
+    let sp = verify.spec<OrderSoundnessModel, OrderState, OrderAct>(OrderSoundnessModel {})
+    let explored = sp.try_explore(verify.ExploreOptions { name: "order_conformance" })
+    explored.verdict.assert_proved()
+    let n = explored.space.states_len()
+    for i in 0..n {
+        let .Some(st) = explored.space.get_cloned(i) else { continue }
+        let csv_data = build_order_csv(st)
+        let verdict: Result<Summary, Error> = try {
+            let (s, _) = reconcile_slices(csv_data, clean, .Name("sku"), Options.default())?
+            Result.Ok(s)
+        } catch {
+            e => Result.Err(e)
+        }
+        if st.has_bad {
+            match verdict {
+                .Ok(_) => assert false
+                .Err(Error.DuplicateKey { side: .Left, row, .. }) => {
+                    assert st.bad_is_dup && row == st.bad_at.to_u64()
+                }
+                .Err(Error.OutOfOrderKey { side: .Left, row, .. }) => {
+                    assert !st.bad_is_dup && row == st.bad_at.to_u64()
+                }
+                .Err(_) => assert false
+            }
+        } else {
+            assert verdict is .Ok(s) && s.complete && s.counts.removed == st.len.to_u64()
+        }
+    }
+}
+
+test "property: streaming reconciler matches naive reference across random chunks and edits" {
+    verify.property(verify.TrialOptions { seed: 4201, trials: 80, name: "reconcile_diff_prop" }) { mut t =>
+        let keys: u64 = 1 + t.pick(10)
+        let lbuf = std.bytes.Bytes.new()
+        let rbuf = std.bytes.Bytes.new()
+        lbuf.push_str("sku,price,note\n")
+        rbuf.push_str("sku,price,note\n")
+        for i in 0..keys {
+            let mode = t.pick(5)
+            let lv = if t.pick(2) == 0 { "19.99" } else { "29.99" }
+            let rv = if t.pick(2) == 0 { "19.99" } else { "199.99" }
+            let note = if t.pick(2) == 0 { "\"a,b\"" } else { "\"x\"\"y\"" }
+            if mode != 1 {
+                push_sku_8(mut lbuf, i + 1)
+                lbuf.push_byte(',')
+                lbuf.push_str(lv)
+                lbuf.push_byte(',')
+                lbuf.push_str(note)
+                lbuf.push_byte('\n')
+            }
+            if mode != 2 {
+                push_sku_8(mut rbuf, i + 1)
+                rbuf.push_byte(',')
+                rbuf.push_str(rv)
+                rbuf.push_byte(',')
+                rbuf.push_str(note)
+                rbuf.push_byte('\n')
+            }
+        }
+        let chunk_sz: u64 = 1 + t.pick(17)
+        let lbytes = lbuf.view_of()
+        let rbytes = rbuf.view_of()
+        let got = try {
+            reconcile_chunked(lbytes, rbytes, chunk_sz, .Name("sku"), Options.default())?
+        } catch {
+            e => {
+                t.show("reconcile_error", e.message())
+                return false
+            }
+        }
+        let exp = try {
+            ref_reconcile(lbytes, rbytes, "sku", Options.default())?
+        } catch {
+            e => {
+                t.show("reference_error", e.message())
+                return false
+            }
+        }
+        got.0.complete && got.0.sorted_verified && got.0.counts == exp.counts && got.1.len() == exp.diffs.len()
+    }
+}

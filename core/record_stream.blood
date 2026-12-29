@@ -1,0 +1,258 @@
+namespace bloodcompare_core
+
+/// Contiguous decoded bytes for one CSV record, reused across rows with zero per-row allocation.
+pub struct RowBuf {
+    priv bytes: std.bytes.Bytes
+    priv offs: Vec<u64>
+    pub row: u64 = 0
+    pub line: u64 = 0
+    pub byte_offset: u64 = 0
+    pub field_count: u64 = 0
+}
+
+pub fn RowBuf.new() -> RowBuf {
+    RowBuf {
+        bytes: std.bytes.Bytes.with_capacity(512)
+        offs: Vec.with_capacity<u64>(64)
+    }
+}
+
+pub fn RowBuf.clear(mut r: RowBuf) {
+    r.bytes.clear()
+    r.offs.clear()
+    r.field_count = 0
+}
+
+pub fn RowBuf.len(r: RowBuf) -> u64 {
+    r.field_count
+}
+
+/// Borrow decoded field `i` as `[u8]` (empty slice if `i >= field_count`).
+pub fn RowBuf.field(r: RowBuf, i: u64) -> [u8] {
+    if i >= r.field_count { return r.bytes.view_range(0, 0) }
+    let base = i * 2
+    r.bytes.view_range(r.offs[base], r.offs[base + 1])
+}
+
+/// Copy `field(i)` out as validated UTF-8 `str`.
+pub fn RowBuf.field_str(r: RowBuf, side: Side, i: u64) -> str fails { Error } {
+    let raw = r.field(i)
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed {} => fail .Utf8Error {
+            side
+            row: r.row
+            line: r.line
+            column: i
+            byte_offset: r.byte_offset
+        }
+    }
+}
+
+/// Clone decoded fields into a `Vec<str>`, validating UTF-8.
+pub fn RowBuf.to_strings(r: RowBuf, side: Side) -> Vec<str> fails { Error } {
+    let out: Vec<str> = Vec.with_capacity<str>(r.field_count)
+    for i in 0..r.field_count {
+        out.push(r.field_str(side, i)?)
+    }
+    out
+}
+
+/// Replace `r`'s content by copying decoded bytes from `src`.
+pub fn RowBuf.copy_from(mut r: RowBuf, src: RowBuf) {
+    r.clear()
+    r.bytes.push_bytes(src.bytes.view_of())
+    for i in 0..src.offs.len() {
+        r.offs.push(src.offs[i])
+    }
+    r.row = src.row
+    r.line = src.line
+    r.byte_offset = src.byte_offset
+    r.field_count = src.field_count
+}
+
+/// Populate `r` from `csv.StreamReader.buffer()` and `spans`, unescaping doubled quotes into `scratch`.
+priv fn fill_row_buf(
+    mut r: RowBuf,
+    data: [u8],
+    spans: [csv.FieldSpan],
+    quote: u8,
+    mut scratch: std.bytes.Bytes,
+) {
+    r.clear()
+    for i in 0..spans.len {
+        let sp = spans[i]
+        let start = r.bytes.len()
+        let raw = sp.slice(data)
+        match sp.quoting {
+            .Plain | .Quoted => {
+                r.bytes.push_bytes(raw)
+            }
+            .Escaped => {
+                let need = raw.len + 64
+                scratch.clear()
+                scratch.resize(need, 0u8)
+                let dst = scratch.slice_mut(0, scratch.len())
+                let n = csv.unescape_to_slice(raw, quote, mut dst)
+                r.bytes.push_bytes(scratch.view_range(0, n))
+            }
+        }
+        let end = r.bytes.len()
+        r.offs.push(start)
+        r.offs.push(end)
+    }
+    r.field_count = spans.len
+}
+
+/// Outcome of pulling one non-blank record from [[RecordStream]].
+@derive(Copy, Eq, Show)
+pub enum PullOutcome {
+    Row
+    NeedMore
+    Eof
+}
+
+/// Streaming RFC-4180 CSV record reader over arbitrary chunk boundaries.
+/// Strips one leading UTF-8 BOM on stream start, skips completely blank lines
+/// (`fields == 0`), and tracks exact 1-based physical line and 0-based byte offset.
+pub struct RecordStream {
+    priv side: Side
+    priv quote: u8
+    priv reader: csv.StreamReader
+    priv spans: Vec<csv.FieldSpan>
+    priv scratch: std.bytes.Bytes
+    priv bom_checked: bool = false
+    priv bom_prefix: std.bytes.Bytes
+    priv bom_bytes: u64 = 0
+    priv data_rows_seen: u64 = 0
+    priv header_seen: bool = false
+    pub total_bytes_fed: u64 = 0
+}
+
+pub fn RecordStream.new(side: Side, opts: Options) -> RecordStream {
+    RecordStream {
+        side
+        quote: opts.quote
+        reader: csv.StreamReader.with_capacity(opts.csv_options(), 65_536)
+        spans: Vec.with_capacity<csv.FieldSpan>(32)
+        scratch: std.bytes.Bytes.with_capacity(256)
+        bom_prefix: std.bytes.Bytes.with_capacity(4)
+    }
+}
+
+pub fn RecordStream.is_finished(s: RecordStream) -> bool {
+    s.reader.is_finished()
+}
+
+pub fn RecordStream.buffered_bytes(s: RecordStream) -> u64 {
+    s.reader.buffered_bytes() + s.bom_prefix.len()
+}
+
+/// Feed the next arbitrary byte chunk into the stream.
+pub fn RecordStream.feed(mut s: RecordStream, chunk: [u8]) {
+    s.total_bytes_fed += chunk.len
+    if chunk.len == 0 { return }
+    if s.bom_checked {
+        s.reader.feed(chunk)
+        return
+    }
+    // Buffer up to 3 bytes so a UTF-8 BOM split across 1-byte chunks is still stripped cleanly.
+    let need = 3 - s.bom_prefix.len()
+    let take = if chunk.len < need { chunk.len } else { need }
+    s.bom_prefix.push_bytes(chunk[0..take])
+    if s.bom_prefix.len() < 3 {
+        return
+    }
+    s.bom_checked = true
+    let skip = csv.bom_len(s.bom_prefix.view_of())
+    s.bom_bytes = skip
+    let rest_prefix = s.bom_prefix.view_range(skip, s.bom_prefix.len())
+    if rest_prefix.len > 0 {
+        s.reader.feed(rest_prefix)
+    }
+    s.bom_prefix.clear()
+    if take < chunk.len {
+        s.reader.feed(chunk[take..chunk.len])
+    }
+}
+
+/// Mark EOF so any pending BOM bytes or unterminated trailing record are flushed.
+pub fn RecordStream.finish(mut s: RecordStream) {
+    if !s.bom_checked {
+        s.bom_checked = true
+        if s.bom_prefix.len() > 0 {
+            let skip = csv.bom_len(s.bom_prefix.view_of())
+            s.bom_bytes = skip
+            let rest = s.bom_prefix.view_range(skip, s.bom_prefix.len())
+            if rest.len > 0 {
+                s.reader.feed(rest)
+            }
+            s.bom_prefix.clear()
+        }
+    }
+    s.reader.finish()
+}
+
+/// Pull the next non-blank record into `out`, tracking exact record line and byte offset.
+pub fn RecordStream.next_record(mut s: RecordStream, mut out: RowBuf) -> PullOutcome fails { Error } {
+    loop {
+        let start_line = s.reader.line()
+        let start_off = s.reader.consumed_bytes() + s.bom_bytes
+        let step = try {
+            s.reader.next_row(mut s.spans)?
+        } catch {
+            e => fail .Csv { side: s.side, error: e }
+        }
+        match step {
+            .NeedMore => return .NeedMore
+            .Eof => return .Eof
+            .Row { row } => {
+                if row.fields == 0 {
+                    continue
+                }
+                let data = s.reader.buffer()
+                fill_row_buf(mut out, data, s.spans.view_of(), s.quote, mut s.scratch)
+                out.line = start_line
+                out.byte_offset = start_off
+                if !s.header_seen {
+                    s.header_seen = true
+                    out.row = 0
+                } else {
+                    s.data_rows_seen += 1
+                    out.row = s.data_rows_seen
+                }
+                return .Row
+            }
+        }
+    }
+}
+
+/// Pull the next non-blank record treating row 1 as data (used for pre-stripped sorted runs).
+pub fn RecordStream.next_data_record(mut s: RecordStream, mut out: RowBuf) -> PullOutcome fails { Error } {
+    loop {
+        let start_line = s.reader.line()
+        let start_off = s.reader.consumed_bytes() + s.bom_bytes
+        let step = try {
+            s.reader.next_row(mut s.spans)?
+        } catch {
+            e => fail .Csv { side: s.side, error: e }
+        }
+        match step {
+            .NeedMore => return .NeedMore
+            .Eof => return .Eof
+            .Row { row } => {
+                if row.fields == 0 {
+                    continue
+                }
+                let data = s.reader.buffer()
+                fill_row_buf(mut out, data, s.spans.view_of(), s.quote, mut s.scratch)
+                out.line = start_line
+                out.byte_offset = start_off
+                s.data_rows_seen += 1
+                out.row = s.data_rows_seen
+                return .Row
+            }
+        }
+    }
+}

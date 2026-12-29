@@ -1,0 +1,160 @@
+namespace bloodcompare_core
+
+priv fn write_opt_u64(mut w: std.json.Writer, name: str, v: Option<u64>) {
+    match v {
+        .Some(n) => w.field_u64(name, n)
+        .None => w.field_null(name)
+    }
+}
+
+/// Encodes one diff record as a compact RFC 8259 JSON object line (terminated with `\n`).
+pub fn write_diff_jsonl(mut w: std.json.Writer, rec: DiffRecord) {
+    let _ = w.object() { mut w =>
+        w.field_str("kind", rec.kind.label())
+        w.field_str("key", rec.key)
+        write_opt_u64(mut w, "left_row", rec.left_row)
+        write_opt_u64(mut w, "right_row", rec.right_row)
+        write_opt_u64(mut w, "left_line", rec.left_line)
+        write_opt_u64(mut w, "right_line", rec.right_line)
+        write_opt_u64(mut w, "left_byte_offset", rec.left_byte_offset)
+        write_opt_u64(mut w, "right_byte_offset", rec.right_byte_offset)
+        if rec.formula_risk {
+            w.field_bool("formula_risk", true)
+        }
+        let _ = w.field_array("changes") { mut w =>
+            for c in rec.cells {
+                let _ = w.object() { mut w =>
+                    w.field_u64("column", c.column)
+                    w.field_str("name", c.name)
+                    w.field_str("old", c.left)
+                    w.field_str("new", c.right)
+                    if c.formula_risk {
+                        w.field_bool("formula_risk", true)
+                    }
+                }
+            }
+        }
+    }
+    w.newline()
+}
+
+priv fn write_summary_fields(mut w: std.json.Writer, s: Summary, preview_capped: bool) {
+    w.field_str("version", s.version)
+    w.field_bool("complete", s.complete)
+    w.field_bool("sorted_verified", s.sorted_verified)
+    w.field_bool("identical", s.counts.identical())
+    w.field_str("key_column", s.key_column)
+    w.field_u64("key_index", s.key_index)
+    w.field_u64("columns", s.columns)
+    let _ = w.field_object("counts") { mut w =>
+        w.field_u64("unchanged", s.counts.unchanged)
+        w.field_u64("changed", s.counts.changed)
+        w.field_u64("added", s.counts.added)
+        w.field_u64("removed", s.counts.removed)
+        w.field_u64("left_total", s.counts.left_total())
+        w.field_u64("right_total", s.counts.right_total())
+        w.field_u64("diff_total", s.counts.diff_total())
+    }
+    w.field_u64("left_bytes", s.left_bytes)
+    w.field_u64("right_bytes", s.right_bytes)
+    w.field_u64("emitted_records", s.emitted_records)
+    w.field_bool("report_truncated", s.report_truncated)
+    w.field_bool("preview_capped", preview_capped)
+    match s.first_diff_key {
+        .Some(k) => {
+            let _ = w.field_object("first_diff") { mut w =>
+                w.field_str("key", k)
+                write_opt_u64(mut w, "row", s.first_diff_row)
+                match s.first_diff_kind {
+                    .Some(kind) => w.field_str("kind", kind.label())
+                    .None => w.field_null("kind")
+                }
+            }
+        }
+        .None => w.field_null("first_diff")
+    }
+}
+
+/// Appends the final certified summary trailer line to a JSONL evidence file.
+pub fn write_summary_jsonl(mut w: std.json.Writer, s: Summary, preview_capped: bool) {
+    let _ = w.object() { mut w =>
+        w.field_str("kind", "summary")
+        write_summary_fields(mut w, s, preview_capped)
+    }
+    w.newline()
+}
+
+/// Encodes one diff record as a standalone JSON line string.
+pub fn format_diff_jsonl(rec: DiffRecord) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    write_diff_jsonl(mut w, rec)
+    w.finish()
+}
+
+/// Formats the structured `--json` summary payload for AI agents and CI pipelines.
+pub fn format_summary_json(
+    s: Summary,
+    preview: [DiffRecord],
+    preview_capped: bool,
+    elapsed_ms: u64,
+    report_path: Option<str>,
+) -> str {
+    let w = std.json.Writer.with_capacity(1024)
+    let _ = w.object() { mut w =>
+        w.field_u64("schema_version", 1)
+        w.field_bool("ok", true)
+        write_summary_fields(mut w, s, preview_capped)
+        w.field_u64("elapsed_ms", elapsed_ms)
+        match report_path {
+            .Some(p) => w.field_str("report_path", p)
+            .None => w.field_null("report_path")
+        }
+        let _ = w.field_array("preview") { mut w =>
+            for rec in preview {
+                let _ = w.object() { mut w =>
+                    w.field_str("kind", rec.kind.label())
+                    w.field_str("key", rec.key)
+                    write_opt_u64(mut w, "left_row", rec.left_row)
+                    write_opt_u64(mut w, "right_row", rec.right_row)
+                    write_opt_u64(mut w, "left_line", rec.left_line)
+                    write_opt_u64(mut w, "right_line", rec.right_line)
+                    write_opt_u64(mut w, "left_byte_offset", rec.left_byte_offset)
+                    write_opt_u64(mut w, "right_byte_offset", rec.right_byte_offset)
+                    if rec.formula_risk {
+                        w.field_bool("formula_risk", true)
+                    }
+                    let _ = w.field_array("changes") { mut w =>
+                        for c in rec.cells {
+                            let _ = w.object() { mut w =>
+                                w.field_u64("column", c.column)
+                                w.field_str("name", c.name)
+                                w.field_str("old", c.left)
+                                w.field_str("new", c.right)
+                                if c.formula_risk {
+                                    w.field_bool("formula_risk", true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.newline()
+    w.finish()
+}
+
+/// Formats a structured fail-closed `--json` error object.
+pub fn format_error_json(err: Error) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    let _ = w.object() { mut w =>
+        w.field_u64("schema_version", 1)
+        w.field_bool("ok", false)
+        w.field_bool("complete", false)
+        w.field_bool("sorted_verified", false)
+        w.field_str("error", err.code())
+        w.field_str("message", err.message())
+    }
+    w.newline()
+    w.finish()
+}
