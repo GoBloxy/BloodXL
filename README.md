@@ -14,6 +14,24 @@ Check the download against `SHA256SUMS.txt`. The CLI archives include the execut
 | Windows x86-64 | Run `.\bloodxl-windows-x86_64.exe --version` in PowerShell. |
 | macOS arm64 | Extract `bloodxl-macos-arm64.tar.gz` and run `./bloodxl --version`. |
 
+## Catalog benchmark results
+
+![Wall time and peak memory at 10M rows](docs/benchmark.svg)
+
+[CI run 52589734191](https://github.com/GoBloxy/BloodXL/actions/runs/52589734191) compared two files of 212 MB each at 1M rows and 2.12 GB each at 10M. Cells show **seconds / peak MiB**. See [benchmarks.json](https://github.com/GoBloxy/BloodXL/releases/download/v0.1.0/benchmarks.json) for trials, input hashes and the exact JSONL.
+
+| Tool | Linux 1M | Linux 10M | Windows 1M | Windows 10M |
+|---|---:|---:|---:|---:|
+| BloodXL | 0.360 / 7.9 | 3.542 / 7.9 | 0.299 / 8.0 | 20.199 / 8.0 |
+| Python csv | 4.718 / 805.0 | 51.022 / 7,904.0 | 4.285 / 806.3 | 49.849 / 7,905.5 |
+| pandas | 3.346 / 722.9 | 30.546 / 6,520.7 | 2.955 / 706.2 | 27.371 / 6,494.2 |
+| Node.js | 2.471 / 422.0 | 33.354 / 3,901.1 | 1.901 / 410.6 | 26.137 / 3,883.7 |
+| DuckDB | 0.581 / 573.9 | 7.217 / 3,318.9 | 0.610 / 442.4 | 7.709 / 2,990.3 |
+| GNU diff | 0.374 / 418.6 | 4.094 / 4,175.6 | 0.320 / 424.7 | 3.205 / 4,181.2 |
+| awk | 0.878 / 3.8 | 9.013 / 3.5 | 1.144 / 8.4 | 11.081 / 8.4 |
+
+BloodXL found the price change at row 8,400,003 (byte 1,780,800,486), removed SKU 10000000 and added SKU 10000001. It used about 8 MiB on both systems. All rivals finished. On Linux, awk used less memory. On Windows, DuckDB, GNU diff and awk finished faster at 10M. Only BloodXL emitted per-cell JSONL and verified key order. GNU diff compared lines only. The 10M timings are single observations on shared runners.
+
 ## Quickstart
 
 ### Build and verify

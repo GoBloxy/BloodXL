@@ -11,7 +11,7 @@ Replace every `[MEASURED_*]` token below with real numbers captured from `./dist
 Build the native release CLI and UI on macOS arm64, Linux x86-64, or Windows (Clang 16+):
 
 ```sh
-blood pkg fetch --frozen
+blood pkg fetch
 blood build bloodxl.main -o ./dist/bloodxl --opt 3
 blood build bloodxl_ui.main -o ./dist/bloodxl-ui --opt 3
 ```
@@ -106,7 +106,7 @@ echo "exit=$?"
 - [ ] `README.md` has 1-line description, quickstart, prerequisites, license, limits, and proof scope
 - [ ] `LICENSE` (MIT) present at repository root
 - [ ] CI green on Linux, macOS, and Windows (`blood check --all-errors`, `blood lint`, `blood test --engine vm`, `blood test --engine native`, release build)
-- [ ] Real native benchmark job (`benchmark-10m`) executed and measured values pasted into `README.md` and video captions
+- [ ] Real native benchmark job (`benchmark-10m-linux` and `benchmark-10m-windows`) executed and measured values pasted into `README.md` and video captions
 - [ ] Negative duplicate-key-near-EOF test output captured and linked
 - [ ] Short demo clip/GIF recorded with unedited stopwatch and visible memory trace
 - [ ] Submit repo URL at `https://blood.so/submit/`

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="558" viewBox="0 0 1040 558" role="img" aria-labelledby="title">
+<title id="title">BloodXL and six rivals on ten million catalog rows per file</title>
+<rect width="1040" height="558" rx="20" fill="#19181c"/>
+<text x="34" y="46" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="28" font-weight="700">10 million rows per file</text>
+<text x="34" y="77" fill="#d1c9c5" font-family="system-ui,sans-serif" font-size="17" font-weight="400">Linux  /  4.24 GB combined  /  one run per tool  /  shorter bars are better</text>
+<text x="201" y="125" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="17" font-weight="650">Wall time (s)</text>
+<text x="34" y="171" fill="#ff7873" font-family="system-ui,sans-serif" font-size="17" font-weight="650">BloodXL</text>
+<rect x="201" y="157" width="19.301" height="14" fill="#ff7873"/>
+<text x="492" y="171" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">3.54</text>
+<text x="34" y="217" fill="#bdb8b7" font-family="system-ui,sans-serif" font-size="17" font-weight="650">Python csv</text>
+<rect x="201" y="203" width="278.000" height="14" fill="#bdb8b7"/>
+<text x="492" y="217" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">51.02</text>
+<text x="34" y="263" fill="#bdb8b7" font-family="system-ui,sans-serif" font-size="17" font-weight="650">pandas</text>
+<rect x="201" y="249" width="166.433" height="14" fill="#bdb8b7"/>
+<text x="492" y="263" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">30.55</text>
+<text x="34" y="309" fill="#bdb8b7" font-family="system-ui,sans-serif" font-size="17" font-weight="650">Node.js</text>
+<rect x="201" y="295" width="181.737" height="14" fill="#bdb8b7"/>
+<text x="492" y="309" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">33.35</text>
+<text x="34" y="355" fill="#bdb8b7" font-family="system-ui,sans-serif" font-size="17" font-weight="650">DuckDB</text>
+<rect x="201" y="341" width="39.322" height="14" fill="#bdb8b7"/>
+<text x="492" y="355" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">7.22</text>
+<text x="34" y="401" fill="#bdb8b7" font-family="system-ui,sans-serif" font-size="17" font-weight="650">GNU diff</text>
+<rect x="201" y="387" width="22.307" height="14" fill="#bdb8b7"/>
+<text x="492" y="401" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">4.09</text>
+<text x="34" y="447" fill="#bdb8b7" font-family="system-ui,sans-serif" font-size="17" font-weight="650">awk</text>
+<rect x="201" y="433" width="49.109" height="14" fill="#bdb8b7"/>
+<text x="492" y="447" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">9.01</text>
+<text x="615" y="125" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="17" font-weight="650">Peak memory (MiB)</text>
+<rect x="615" y="157" width="0.277" height="14" fill="#ff7873"/>
+<text x="906" y="171" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">7.88</text>
+<rect x="615" y="203" width="278.000" height="14" fill="#bdb8b7"/>
+<text x="906" y="217" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">7,904.04</text>
+<rect x="615" y="249" width="229.346" height="14" fill="#bdb8b7"/>
+<text x="906" y="263" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">6,520.72</text>
+<rect x="615" y="295" width="137.209" height="14" fill="#bdb8b7"/>
+<text x="906" y="309" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">3,901.11</text>
+<rect x="615" y="341" width="116.733" height="14" fill="#bdb8b7"/>
+<text x="906" y="355" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">3,318.93</text>
+<rect x="615" y="387" width="146.865" height="14" fill="#bdb8b7"/>
+<text x="906" y="401" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">4,175.62</text>
+<rect x="615" y="433" width="0.123" height="14" fill="#bdb8b7"/>
+<text x="906" y="447" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="16" font-weight="400">3.50</text>
+<text x="34" y="505" fill="#f5f2ef" font-family="system-ui,sans-serif" font-size="15" font-weight="400">Only BloodXL writes cell-level JSONL. GNU diff compares lines. Node and awk compare rows by first field.</text>
+<text x="34" y="532" fill="#bdb8b7" font-family="system-ui,sans-serif" font-size="14" font-weight="400">Source   GoBloxy/BloodXL   /   run 52589734191   /   benchmarks.json</text>
+</svg>
