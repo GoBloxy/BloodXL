@@ -4,8 +4,13 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore: ["README.md", "docs/**"]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -34,7 +39,7 @@ jobs:
           fi
 
   build-linux:
-    name: "Linux x86-64 (ubuntu-22.04, glibc 2.35 baseline)"
+    name: "Linux x86-64 (glibc 2.35 baseline)"
     runs-on: ubuntu-22.04
     needs: [init-release]
     if: always() && (github.event_name == 'pull_request' || needs.init-release.result == 'success')
@@ -84,12 +89,13 @@ jobs:
 
       - name: Build portable Linux x86-64 CLI and UI binaries
         env:
-          BLOOD_CPU: generic
+          BLOOD_CPU: x86-64
         run: |
           set -euo pipefail
           mkdir -p dist
           blood build bloodxl.main -o dist/bloodxl-linux-x86_64 --opt 3
           blood build bloodxl_ui.main -o dist/bloodxl-ui-linux-x86_64 --opt 3
+          strip dist/bloodxl-linux-x86_64
           {
             echo "=== ldd bloodxl-linux-x86_64 ==="
             ldd dist/bloodxl-linux-x86_64 || true
@@ -122,6 +128,30 @@ jobs:
           test ! -f /tmp/bx-dup/partial.jsonl
           rm -rf /tmp/bx-smoke /tmp/bx-dup
 
+      - name: Package and verify Linux CLI
+        run: |
+          set -euo pipefail
+          mkdir -p pkg/DEBIAN pkg/usr/bin pkg/usr/share/doc/bloodxl
+          install -m755 dist/bloodxl-linux-x86_64 pkg/usr/bin/bloodxl
+          cp LICENSE pkg/usr/share/doc/bloodxl/copyright
+          cp README.md pkg/usr/share/doc/bloodxl/
+          cat > pkg/DEBIAN/control <<'EOF'
+          Package: bloodxl
+          Version: 0.1.0
+          Architecture: amd64
+          Maintainer: GoBloxy <GoBloxy@users.noreply.github.com>
+          Depends: libc6 (>= 2.35)
+          Description: Streaming keyed CSV reconciliation
+          EOF
+          dpkg-deb --root-owner-group --build pkg dist/bloodxl_0.1.0_amd64.deb
+          dpkg-deb -x dist/*.deb unpacked
+          unpacked/usr/bin/bloodxl --version
+          tar czf dist/bloodxl-linux-x86_64.tar.gz README.md LICENSE -C pkg/usr/bin bloodxl
+          mkdir portable
+          tar xzf dist/*.tar.gz -C portable
+          portable/bloodxl --version
+          cmp portable/bloodxl unpacked/usr/bin/bloodxl
+
       - name: Upload Linux release assets directly (zero Actions storage)
         if: github.event_name != 'pull_request'
         env:
@@ -130,6 +160,7 @@ jobs:
           gh release upload "$RELEASE_TAG" \
             dist/bloodxl-linux-x86_64 \
             dist/bloodxl-ui-linux-x86_64 \
+            dist/*.deb dist/*.tar.gz \
             dist/linux-runtime-info.txt \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
@@ -179,6 +210,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           blood --version
           clang --version
           blood pkg fetch
@@ -193,6 +225,7 @@ jobs:
           BLOOD_CPU: generic
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           blood build bloodxl.main -o dist\bloodxl-windows-x86_64.exe --opt 3
           blood build bloodxl_ui.main -o dist\bloodxl-ui-windows-x86_64.exe --opt 3
@@ -286,6 +319,11 @@ jobs:
           set -e
           test "$rc" -eq 1
           rm -rf /tmp/bx-mac
+          cp dist/bloodxl-macos-arm64 bloodxl
+          tar czf dist/bloodxl-macos-arm64.tar.gz bloodxl README.md LICENSE
+          mkdir portable
+          tar xzf dist/*.tar.gz -C portable
+          portable/bloodxl --version
 
       - name: Upload macOS release assets directly (zero Actions storage)
         if: github.event_name != 'pull_request'
@@ -294,12 +332,13 @@ jobs:
         run: |
           gh release upload "$RELEASE_TAG" \
             dist/bloodxl-macos-arm64 \
+            dist/*.tar.gz \
             dist/bloodxl-ui-macos-arm64 \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
 
   benchmark-10m-linux:
-    name: "Benchmark 1M + 10M rows (Linux ubuntu-22.04)"
+    name: "Benchmark 1M + 10M rows (Linux)"
     runs-on: ubuntu-22.04
     needs: [build-linux]
     if: github.event_name != 'pull_request'
@@ -318,8 +357,13 @@ jobs:
           gh release download "$RELEASE_TAG" -p bloodxl-linux-x86_64 -D dist --repo "$GITHUB_REPOSITORY"
           chmod +x dist/bloodxl-linux-x86_64
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install pandas==2.3.3 duckdb-cli==1.4.4.post2
+
       - name: Run 1M + 10M fair benchmark suite
-        run: python3 scripts/bench_linux.py dist/bloodxl-linux-x86_64 benchmarks-linux.json
+        run: python scripts/bench_linux.py dist/bloodxl-linux-x86_64 benchmarks-linux.json
 
       - name: Upload benchmarks-linux.json to release
         env:
@@ -341,6 +385,11 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           gh release download $env:RELEASE_TAG -p bloodxl-windows-x86_64.exe -D dist --repo $env:GITHUB_REPOSITORY
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install pandas==2.3.3 duckdb-cli==1.4.4.post2
 
       - name: Run 1M + 10M Windows benchmark suite
         shell: pwsh
@@ -370,17 +419,18 @@ jobs:
           from pathlib import Path
           linux = json.loads(Path("rel/benchmarks-linux.json").read_text())
           win = json.loads(Path("rel/benchmarks-windows.json").read_text())
-          combined = {"schema_version": 1, "linux": linux, "windows": win}
+          for system in (linux, win):
+              for size in ("1m", "10m"):
+                  assert system["workloads"][size]["sha256"] == linux["workloads"][size]["sha256"]
+          combined = {"schema_version": 2, "sample_test_case": linux["sample_test_case"], "linux": linux, "windows": win}
           Path("rel/benchmarks.json").write_text(json.dumps(combined, indent=2) + "\n")
           PY
           (
             cd rel
             rm -f SHA256SUMS.txt
-            sha256sum bloodxl-linux-x86_64 bloodxl-ui-linux-x86_64 \
-              bloodxl-windows-x86_64.exe bloodxl-ui-windows-x86_64.exe \
-              bloodxl-macos-arm64 bloodxl-ui-macos-arm64 \
-              benchmarks.json benchmarks-linux.json benchmarks-windows.json \
-              linux-runtime-info.txt > SHA256SUMS.txt
+            sha256sum * > ../sums
+            mv ../sums SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
           gh release upload "$RELEASE_TAG" rel/benchmarks.json rel/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber

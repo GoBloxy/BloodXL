@@ -2,11 +2,17 @@
 
 ![BloodXL banner](assets/bloodxl-banner.jpg)
 
-Compare two sorted CSV exports by ID, inspect changed cells and save a small report without loading either file into memory in full.
+Reconcile multi-GB ERP, billing, catalog and database exports by ID. A worksheet in Excel stops at 1,048,576 rows. A Python dictionary or pandas merge can exhaust memory, and a line diff cannot tell you which column changed for a SKU. BloodXL scans sorted files together and writes each changed cell, its key, and the byte offsets to JSONL. It checks ordering and duplicate keys through the last row.
 
-Built in **[Blood](https://blood.so/) `0.0.25`** with a pure, zero-RC streaming core (`caps: []`), exhaustive `pkg/verify` proofs, a scriptable CI/agent CLI, and a warm-dark native `pkg/ui` desktop app.
+## Download [v0.1.0](https://github.com/GoBloxy/BloodXL/releases/tag/v0.1.0)
 
-> **Pre-alpha status:** Blood `0.0.25` is pre-alpha. Local checks on this workstation run on the Blood VM (`blood check --all-errors`, `blood lint`, `blood test --engine vm --skip-tag native`); native binary sizes, wall times, and peak RSS require a Clang/MSVC CI runner and are explicitly marked **pending native CI measurement** below.
+Check the download against `SHA256SUMS.txt`. The CLI archives include the executable, README and license. Desktop binaries are separate.
+
+| Platform | CLI |
+|---|---|
+| Linux x86-64, glibc 2.35+ | Extract `bloodxl-linux-x86_64.tar.gz` and run `./bloodxl --version`, install `bloodxl_0.1.0_amd64.deb` with `sudo dpkg -i bloodxl_0.1.0_amd64.deb`, or download `bloodxl-linux-x86_64` and use `chmod +x`. |
+| Windows x86-64 | Run `.\bloodxl-windows-x86_64.exe --version` in PowerShell. |
+| macOS arm64 | Extract `bloodxl-macos-arm64.tar.gz` and run `./bloodxl --version`. |
 
 ## Quickstart
 
@@ -15,10 +21,11 @@ Built in **[Blood](https://blood.so/) `0.0.25`** with a pure, zero-RC streaming 
 Requires Blood `0.0.25` (`toolchain: "0.0.25"` in `workspace.blood`). Native builds require Clang 16+ (plus MSVC Build Tools and Windows SDK on Windows).
 
 ```sh
-blood pkg fetch --frozen
+blood pkg fetch
 blood check --all-errors
 blood lint
 blood test --engine vm --skip-tag native
+blood test --engine native
 blood build bloodxl.main -o bloodxl --opt 3
 ```
 
@@ -40,7 +47,7 @@ Plants exactly one price change (`19.99 -> 199.99`) at 1-based data row `8,400,0
 # Human-readable summary + streaming JSONL evidence file
 ./bloodxl diff ./fixtures/left.csv ./fixtures/right.csv --key sku --out report.jsonl
 
-# Structured JSON summary for CI pipelines and AI coding agents
+# Structured JSON summary for CI pipelines
 ./bloodxl diff ./fixtures/left.csv ./fixtures/right.csv --key sku --out report.jsonl --json
 
 # Unsorted exports: bounded external chunk sort + k-way streaming merge
@@ -91,12 +98,7 @@ Features:
 
 JSONL avoids spreadsheet formula auto-execution. Values starting with `=`, `+`, `-`, `@`, `\t`, or `\r` are preserved verbatim for forensic accuracy and annotated with `"formula_risk": true`.
 
-```json
-{"kind":"changed","key":"08400003","left_row":8400003,"right_row":8400003,"left_line":8400004,"right_line":8400004,"left_byte_offset":1680000460,"right_byte_offset":1680000460,"changes":[{"column":4,"name":"price","old":"19.99","new":"199.99"}]}
-{"kind":"summary","version":"0.1.0","complete":true,"sorted_verified":true,"identical":false,"key_column":"sku","key_index":0,"columns":8,"counts":{"unchanged":9999999,"changed":1,"added":0,"removed":0,"left_total":10000000,"right_total":10000000,"diff_total":1},"left_bytes":2000000000,"right_bytes":2000000000,"emitted_records":1,"report_truncated":false,"preview_capped":false,"first_diff":{"key":"08400003","row":8400003,"kind":"changed"}}
-```
-
-*(Example offsets illustrate format; use live output from `./bloodxl gen-fixture` + `./bloodxl diff` for exact fixture byte offsets.)*
+See `sample_test_case` in [benchmarks.json](https://github.com/GoBloxy/BloodXL/releases/download/v0.1.0/benchmarks.json) for the CLI output and exact JSONL records.
 
 ## Architecture
 
@@ -141,18 +143,20 @@ workspace.blood (toolchain: "0.0.25", members: [".", "core", "gui"])
 4. **What the proofs do NOT cover:**
    - Operating system I/O, kernel page caching, GPU/font/windowing code in `pkg/ui`, native C libraries, files exceeding configured field/column bounds, or arbitrary disk failures.
 
-## Fair benchmark protocol
+## Reproduce the benchmarks
 
-No native binary size, wall time, or peak RSS numbers are published until measured directly on a native release build (`blood build bloodxl.main -o bloodxl --opt 3`). The workflow job `benchmark-10m` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) automates collection on `ubuntu-latest`:
+Install Python 3.11, Node.js, GNU diff and awk (included with Git for Windows), and GNU time on Linux. Use the release CLI built with Blood 0.0.25 and `--opt 3`.
 
-| Metric | Acceptance target (from design spec) | Measured value |
-|---|---:|---|
-| Release CLI binary size | `<= 6 MiB` (aim) | Pending native CI measurement |
-| 10M-row (~2 GB × 2) wall time | Record cold & warm p50/p95 | Pending native CI measurement |
-| 10M-row peak RSS (`Maximum resident set size`) | `<= 48 MiB` (aim) | Pending native CI measurement |
-| Local VM verification (`blood test --engine vm --skip-tag native`) | All pure tests passing, `pkg/verify` `Proved` | `22 passed, 0 failed, 0 skipped, 0 refused` (5 `@tag("native")` CLI/UI integration tests pending native CI) |
+```sh
+python -m pip install pandas==2.3.3 duckdb-cli==1.4.4.post2
+python scripts/bench_linux.py ./bloodxl results.json
+# Windows
+python scripts/bench_windows.py ./bloodxl-windows-x86_64.exe results.json
+```
 
-When comparing against Excel, DuckDB, or Power Query, publish OS, CPU, RAM, SSD, compiler flags, input hashes, cold vs. warm runs, and exact setup time separately.
+Each tool reads the same hashed catalog files with a quoted comma, a changed price, a removed SKU and an added SKU. Generation and hashing precede timing. Runs include startup and output, with no cache flush. Results use the median of three fresh processes at 1M rows and one run at 10M. Throughput counts both files in decimal MB and rows from one side. Peak memory uses GNU time or Win32 PeakWorkingSetSize. Size counts only the executable, excluding libraries and packages.
+
+Only BloodXL produces per-cell evidence and verifies key order. Python csv, pandas and DuckDB compare complete parsed rows by key. Node and awk compare serialized lines by first field, valid for this single-line fixture. GNU diff compares lines only. The harness checks exact changed keys or corresponding deleted and inserted lines. Ratios divide rival measurements by BloodXL measurements. Failed allocations have no throughput or speedup.
 
 ## Uninstall
 
